@@ -1,41 +1,30 @@
-/* Copyright 2023 Man Group Operations Limited
+/* Copyright 2026 Man Group Operations Limited
  *
  * Use of this software is governed by the Business Source License 1.1 included in the file licenses/BSL.txt.
  *
- * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software will be governed by the Apache License, version 2.0.
+ * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software
+ * will be governed by the Apache License, version 2.0.
  */
 
 #pragma once
 
-#include <memory>
-
 #include <arcticdb/util/bitset.hpp>
-#include <arcticdb/util/preconditions.hpp>
 #include <arcticdb/util/string_wrapping_value.hpp>
+#include <arcticdb/util/regex_filter.hpp>
 #include <arcticdb/processing/operation_types.hpp>
 #include <arcticdb/pipeline/value.hpp>
-#include <arcticdb/pipeline/value_set.hpp>
-#include <arcticdb/column_store/column.hpp>
-#include <arcticdb/column_store/string_pool.hpp>
+#include <memory>
+#include <utility>
 
 namespace arcticdb {
 
-struct ColumnNameTag{};
+struct ColumnNameTag {};
 using ColumnName = util::StringWrappingValue<ColumnNameTag>;
 
-struct ValueNameTag{};
-using ValueName = util::StringWrappingValue<ValueNameTag>;
-
-struct ValueSetNameTag{};
-using ValueSetName = util::StringWrappingValue<ValueSetNameTag>;
-
-struct ExpressionNameTag{};
-using ExpressionName = util::StringWrappingValue<ExpressionNameTag>;
-
-using VariantNode = std::variant<std::monostate, ColumnName, ValueName, ValueSetName, ExpressionName>;
-
-struct ProcessingSegment;
-class Store;
+struct ProcessingUnit;
+class Column;
+class StringPool;
+class ValueSet;
 
 /*
  * Wrapper class combining a column with the string pool containing strings for that column
@@ -43,76 +32,102 @@ class Store;
 struct ColumnWithStrings {
     std::shared_ptr<Column> column_;
     const std::shared_ptr<StringPool> string_pool_;
+    std::string column_name_;
 
-    ARCTICDB_MOVE_COPY_DEFAULT(ColumnWithStrings)
+    ColumnWithStrings(std::unique_ptr<Column>&& col, std::string_view col_name);
 
-    explicit ColumnWithStrings(std::unique_ptr<Column>&& col) :
-        column_(std::move(col)) {
-    }
+    ColumnWithStrings(
+            std::unique_ptr<Column> column, std::shared_ptr<StringPool> string_pool, std::string_view col_name
+    );
 
-    ColumnWithStrings(Column&& col, std::shared_ptr<StringPool> string_pool) :
-        column_(std::make_shared<Column>(std::move(col))),
-        string_pool_(std::move(string_pool)) {
-    }
+    ColumnWithStrings(Column&& col, std::shared_ptr<StringPool> string_pool, std::string_view col_name);
 
-    ColumnWithStrings(std::shared_ptr<Column> column, const std::shared_ptr<StringPool>& string_pool) :
-        column_(std::move(column)),
-        string_pool_(string_pool) {
-    }
+    ColumnWithStrings(
+            std::shared_ptr<Column> column, const std::shared_ptr<StringPool>& string_pool,
+            std::string_view col_name = ""
+    );
 
-    [[nodiscard]] std::optional<std::string_view> string_at_offset(StringPool::offset_t offset, bool strip_fixed_width_trailing_nulls=false) const {
-        if (UNLIKELY(!column_ || !string_pool_))
-            return std::nullopt;
-        util::check(!column_->is_inflated(), "Unexpected inflated column in filtering");
-        if (!is_a_string(offset)) {
-            return std::nullopt;
-        }
-        std::string_view raw = string_pool_->get_view(offset);
-        if (strip_fixed_width_trailing_nulls && is_fixed_string_type(column_->type().data_type())) {
-            auto char_width = is_utf_type(slice_value_type(column_->type().data_type())) ? UNICODE_WIDTH : ASCII_WIDTH;
-            const std::string_view null_char_view("\0\0\0\0", char_width);
-            while(!raw.empty() && raw.substr(raw.size() - char_width) == null_char_view) {
-                raw.remove_suffix(char_width);
-            }
-        }
-        return raw;
-    }
+    [[nodiscard]] std::optional<std::string_view> string_at_offset(
+            entity::position_t offset, bool strip_fixed_width_trailing_nulls = false
+    ) const;
 
-    [[nodiscard]] std::optional<size_t> get_fixed_width_string_size() const {
-        if (!column_ || !string_pool_)
-            return std::nullopt;
-
-        util::check(!column_->is_inflated(), "Unexpected inflated column in filtering");
-        for(position_t i = 0; i < column_->row_count(); ++i) {
-            auto offset = column_->scalar_at<StringPool::offset_t>(i);
-            if (offset != std::nullopt) {
-                std::string_view raw = string_pool_->get_view(offset.value());
-                return raw.size();
-            }
-        }
-        return std::nullopt;
-    }
+    [[nodiscard]] std::optional<size_t> get_fixed_width_string_size() const;
 };
 
 struct FullResult {};
 
 struct EmptyResult {};
 
-using VariantData = std::variant<FullResult, EmptyResult, std::shared_ptr<Value>, std::shared_ptr<ValueSet>, ColumnWithStrings, std::shared_ptr<util::BitSet>>;
+using VariantData = std::variant<
+        FullResult, EmptyResult, std::shared_ptr<Value>, std::shared_ptr<ValueSet>, ColumnWithStrings, util::BitSet,
+        std::shared_ptr<util::RegexGeneric>>;
+
+// Used to represent that an ExpressionNode returns a bitset
+struct BitSetTag {};
 
 /*
  * Basic AST node.
  */
 struct ExpressionNode {
-    VariantNode left_;
-    VariantNode right_;
-    OperationType operation_type_;
+    using Leaf = std::variant<
+            ColumnName, std::shared_ptr<Value>, std::shared_ptr<ValueSet>, std::shared_ptr<util::RegexGeneric>>;
 
-    ExpressionNode(VariantNode left, VariantNode right, OperationType op);
+    struct Operation {
+        Operation(
+                OperationType operation_type, std::shared_ptr<ExpressionNode> left,
+                std::shared_ptr<ExpressionNode> right = nullptr, std::shared_ptr<ExpressionNode> condition = nullptr
+        ) :
+            operation_type_(operation_type),
+            left_(std::move(left)),
+            right_(std::move(right)),
+            condition_(std::move(condition)) {}
 
-    ExpressionNode(VariantNode left, OperationType op);
+        OperationType operation_type_;
+        std::shared_ptr<ExpressionNode> left_;
+        std::shared_ptr<ExpressionNode> right_;
+        std::shared_ptr<ExpressionNode> condition_;
+    };
 
-    VariantData compute(ProcessingSegment& seg, const std::shared_ptr<Store>& store) const;
+    std::variant<Leaf, Operation> kind_;
+
+    // Used as a memoization hash key and for debugging
+    std::string label_;
+
+    explicit ExpressionNode(Leaf leaf);
+
+    ExpressionNode(
+            std::shared_ptr<ExpressionNode> condition, std::shared_ptr<ExpressionNode> left,
+            std::shared_ptr<ExpressionNode> right, OperationType op
+    );
+
+    ExpressionNode(std::shared_ptr<ExpressionNode> left, std::shared_ptr<ExpressionNode> right, OperationType op);
+
+    ExpressionNode(std::shared_ptr<ExpressionNode> left, OperationType op);
+
+    [[nodiscard]] bool is_operation() const { return std::holds_alternative<Operation>(kind_); }
+
+    [[nodiscard]] bool is_value() const {
+        return std::holds_alternative<Leaf>(kind_) &&
+               std::holds_alternative<std::shared_ptr<Value>>(std::get<Leaf>(kind_));
+    }
+
+    VariantData compute(ProcessingUnit& seg) const;
+
+    std::variant<BitSetTag, DataType> compute(const ankerl::unordered_dense::map<std::string, DataType>& column_types
+    ) const;
+
+  private:
+    enum class ValueSetState { NOT_A_SET, EMPTY_SET, NON_EMPTY_SET };
+
+    static std::variant<BitSetTag, DataType> leaf_return_type(
+            const Leaf& leaf, const ankerl::unordered_dense::map<std::string, DataType>& column_types,
+            ValueSetState& value_set_state
+    );
+
+    static std::variant<BitSetTag, DataType> child_return_type(
+            const ExpressionNode& child, const ankerl::unordered_dense::map<std::string, DataType>& column_types,
+            ValueSetState& value_set_state
+    );
 };
 
-} //namespace arcticdb
+} // namespace arcticdb

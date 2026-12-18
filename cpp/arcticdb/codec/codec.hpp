@@ -1,112 +1,81 @@
-/* Copyright 2023 Man Group Operations Limited
+/* Copyright 2026 Man Group Operations Limited
  *
  * Use of this software is governed by the Business Source License 1.1 included in the file licenses/BSL.txt.
  *
- * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software will be governed by the Apache License, version 2.0.
+ * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software
+ * will be governed by the Apache License, version 2.0.
  */
 
 #pragma once
 
 #include <arcticdb/entity/types.hpp>
-#include <arcticdb/util/buffer.hpp>
-
-#include <arcticdb/codec/segment.hpp>
-#include <arcticdb/util/pb_util.hpp>
-#include <arcticdb/util/hash.hpp>
-#include <arcticdb/column_store/column_data.hpp>
-#include <arcticdb/column_store/memory_segment.hpp>
-
-#include <cstdlib>
-#include <cstdint>
-#include <memory>
-#include <variant>
+#include <arcticdb/codec/encode_common.hpp>
+#include <arcticdb/entity/protobufs.hpp>
+#include <arcticdb/entity/stream_descriptor.hpp>
+#include <arcticdb/codec/segment_header.hpp>
 
 namespace arcticdb {
 
-//TODO  Provide tuning parameters to choose the encoding through encoding tags (also acting as config options)
-template<template<typename> class F, class TD>
-struct TypedBlockEncoderImpl;
+using ShapesBlockTDT = entity::TypeDescriptorTag<
+        entity::DataTypeTag<entity::DataType::INT64>, entity::DimensionTag<entity::Dimension::Dim0>>;
 
-template<template<typename> class F, class TD>
-struct BlockEncoderHelper : public TypedBlockEncoderImpl<F, TD> {
-    using FieldType = F<TD>;
-    using TypeDescriptorTag = TD;
-    using DimTag = typename TD::DimensionTag;
-    using DataTag = typename TD::DataTypeTag;
-};
+Segment encode_dispatch(
+        SegmentInMemory&& in_mem_seg, const arcticdb::proto::encoding::VariantCodec& codec_opts,
+        EncodingVersion encoding_version
+);
 
-template<typename TD>
-using BlockEncoder = BlockEncoderHelper<TypedBlockData, TD>;
+void add_bitmagic_compressed_size(
+        const ColumnData& column_data, size_t& max_compressed_bytes, size_t& uncompressed_bytes
+);
 
-struct ColumnEncoder {
-    static std::pair<size_t, size_t> max_compressed_size(
-        const arcticdb::proto::encoding::VariantCodec &codec_opts,
-        ColumnData &column_data);
+void encode_sparse_map(ColumnData& column_data, EncodedFieldImpl& field, Buffer& out, std::ptrdiff_t& pos);
 
-    static void encode(
-        const arcticdb::proto::encoding::VariantCodec &codec_opts,
-        ColumnData &f,
-        arcticdb::proto::encoding::EncodedField &field,
-        Buffer &out,
-        std::ptrdiff_t &pos);
-};
+Segment encode_v2(SegmentInMemory&& in_mem_seg, const arcticdb::proto::encoding::VariantCodec& codec_opts);
 
-size_t encode_bitmap(
-    const util::BitMagic &sparse_map,
-    Buffer &out,
-    std::ptrdiff_t &pos);
+Segment encode_v1(SegmentInMemory&& in_mem_seg, const arcticdb::proto::encoding::VariantCodec& codec_opts);
 
-Segment encode(
-    SegmentInMemory&& in_mem_seg,
-    const arcticdb::proto::encoding::VariantCodec &codec_opts);
+void decode_v1(
+        const Segment& segment, const SegmentHeader& hdr, SegmentInMemory& res, const StreamDescriptor& desc,
+        bool is_decoding_incompletes = false
+);
 
-SegmentInMemory decode(
-    Segment&& segment);
+void decode_v2(const Segment& segment, const SegmentHeader& hdr, SegmentInMemory& res, const StreamDescriptor& desc);
 
-void decode(
-    const Segment& segment,
-    const arcticdb::proto::encoding::SegmentHeader& hdr,
-    SegmentInMemory& res,
-    const StreamDescriptor::Proto& desc);
+SizeResult max_compressed_size_dispatch(
+        const SegmentInMemory& in_mem_seg, const arcticdb::proto::encoding::VariantCodec& codec_opts,
+        EncodingVersion encoding_version
+);
 
-template<class DS>
-std::size_t decode(
-    const TypeDescriptor &td,
-    const arcticdb::proto::encoding::EncodedField &field,
-    const uint8_t *input,
-    DS &data_sink,
-    std::optional<util::BitMagic>& bv);
+EncodedFieldCollection decode_encoded_fields(
+        const SegmentHeader& hdr, const uint8_t* data, const uint8_t* begin ARCTICDB_UNUSED
+);
 
-std::optional<google::protobuf::Any> decode_metadata(
-    const Segment& segment);
+SegmentInMemory decode_segment(Segment& segment, AllocationType allocation_type = AllocationType::DYNAMIC);
 
-inline void hash_field(const arcticdb::proto::encoding::EncodedField &field, HashAccum &accum) {
-    auto &n = field.ndarray();
-    for(auto i = 0; i < n.shapes_size(); ++i) {
-        auto v = n.shapes(i).hash();
-        accum(&v);
-    }
+void decode_into_memory_segment(
+        const Segment& segment, SegmentHeader& hdr, SegmentInMemory& res, const entity::StreamDescriptor& desc
+);
 
-    for(auto j = 0; j < n.values_size(); ++j) {
-        auto v = n.values(j).hash();
-        accum(&v);
-    }
-}
+template<class DataSink>
+std::size_t decode_field(
+        const entity::TypeDescriptor& td, const EncodedFieldImpl& field, const uint8_t* input, DataSink& data_sink,
+        std::optional<util::BitMagic>& bv, arcticdb::EncodingVersion encoding_version
+);
 
-inline HashedValue hash_segment_header(const arcticdb::proto::encoding::SegmentHeader &hdr) {
-    HashAccum accum;
-    if (hdr.has_metadata_field()) {
-        hash_field(hdr.metadata_field(), accum);
-    }
-    for (int i = 0; i < hdr.fields_size(); ++i) {
-        hash_field(hdr.fields(i), accum);
-    }
-    if(hdr.has_string_pool_field()) {
-        hash_field(hdr.string_pool_field(), accum);
-    }
-    return accum.digest();
-}
+std::optional<google::protobuf::Any> decode_metadata_from_segment(const Segment& segment);
+
+std::pair<std::optional<google::protobuf::Any>, StreamDescriptor> decode_metadata_and_descriptor_fields(Segment& segment
+);
+
+std::optional<TimeseriesDescriptor> decode_timeseries_descriptor(Segment& segment);
+
+std::optional<TimeseriesDescriptor> decode_timeseries_descriptor_for_incompletes(Segment& segment);
+
+HashedValue get_segment_hash(Segment& seg);
+
+SegmentDescriptorImpl read_segment_descriptor(const uint8_t*& data);
+
 } // namespace arcticdb
 
 #define ARCTICDB_SEGMENT_ENCODER_H_
-#include <arcticdb/codec/codec-inl.hpp>
+#include "codec-inl.hpp"

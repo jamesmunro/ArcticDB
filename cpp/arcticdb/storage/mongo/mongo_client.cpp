@@ -1,42 +1,41 @@
-/* Copyright 2023 Man Group Operations Limited
+/* Copyright 2026 Man Group Operations Limited
  *
  * Use of this software is governed by the Business Source License 1.1 included in the file licenses/BSL.txt.
  *
- * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software will be governed by the Apache License, version 2.0.
+ * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software
+ * will be governed by the Apache License, version 2.0.
  */
 
 #include <arcticdb/storage/mongo/mongo_client.hpp>
 
+#include <bsoncxx/string/to_string.hpp>
 #include <bsoncxx/builder/stream/document.hpp>
 #include <bsoncxx/types.hpp>
-#include <mongocxx/uri.hpp>
 #include <arcticdb/entity/variant_key.hpp>
 #include <arcticdb/storage/mongo/mongo_instance.hpp>
 #include <mongocxx/client.hpp>
 #include <mongocxx/pool.hpp>
 #include <arcticdb/util/preconditions.hpp>
 #include <arcticdb/entity/performance_tracing.hpp>
-#include <arcticdb/util/key_utils.hpp>
 #include <arcticdb/util/exponential_backoff.hpp>
-#include <mongocxx/model/replace_one.hpp>
 #include <mongocxx/config/version.hpp>
-#include <arcticdb/util/composite.hpp>
+#include <arcticdb/storage/failure_simulation.hpp>
 
 namespace arcticdb::storage::mongo {
 
 namespace detail {
 
 template<typename ElementType>
-std::string get_string_element(const ElementType& element) {
+static std::string get_string_element(const ElementType& element) {
 #if (MONGOCXX_VERSION_MAJOR * 1000 + MONGOCXX_VERSION_MINOR) >= 3007
-    return std::string(element.get_string());
+    return bsoncxx::string::to_string(element.get_string().value);
 #else
     return element.get_utf8().value.data();
 #endif
 }
 
 template<typename DocType>
-StreamId stream_id_from_document(DocType& doc, KeyType key_type) {
+static StreamId stream_id_from_document(DocType& doc, KeyType key_type) {
     StreamId stream_id;
     if (is_string_key_type(key_type))
         stream_id = get_string_element(doc["stream_id"]);
@@ -47,10 +46,10 @@ StreamId stream_id_from_document(DocType& doc, KeyType key_type) {
 }
 
 template<typename DocType>
-AtomKey atom_key_from_document(DocType &doc, KeyType key_type) {
-    auto index_type = IndexDescriptor::Type(doc["index_type"].get_int32().value);
+static AtomKey atom_key_from_document(DocType& doc, KeyType key_type) {
+    auto index_type = IndexDescriptorImpl::Type(doc["index_type"].get_int32().value);
     IndexValue start_index, end_index;
-    if (index_type == IndexDescriptor::TIMESTAMP) {
+    if (index_type == IndexDescriptorImpl::Type::TIMESTAMP) {
         start_index = doc["start_time"].get_int64().value;
         end_index = doc["end_time"].get_int64().value;
     } else {
@@ -61,34 +60,33 @@ AtomKey atom_key_from_document(DocType &doc, KeyType key_type) {
     auto stream_id = stream_id_from_document(doc, key_type);
 
     return AtomKeyBuilder()
-        .gen_id(doc["version_id"].get_int64().value)
-        .creation_ts(timestamp(doc["creation_ts"].get_int64().value))
-        .content_hash(doc["content_hash"].get_int64().value)
-        .start_index(start_index)
-        .end_index(end_index)
-        .build(stream_id, key_type);
+            .gen_id(doc["version_id"].get_int64().value)
+            .creation_ts(timestamp(doc["creation_ts"].get_int64().value))
+            .content_hash(doc["content_hash"].get_int64().value)
+            .start_index(start_index)
+            .end_index(end_index)
+            .build(stream_id, key_type);
 }
 
 template<typename DocType>
-RefKey ref_key_from_document(DocType &doc, KeyType key_type) {
+static RefKey ref_key_from_document(DocType& doc, KeyType key_type) {
     auto stream_id = stream_id_from_document(doc, key_type);
     bool is_old_type = key_type == KeyType::VERSION;
-    return RefKey{ stream_id, key_type, is_old_type};
+    return RefKey{stream_id, key_type, is_old_type};
 }
 
 template<typename DocType>
-entity::VariantKey variant_key_from_document(DocType& doc, const VariantKey& key) {
+static entity::VariantKey variant_key_from_document(DocType& doc, const VariantKey& key) {
     auto key_type = variant_key_type(key);
-    if(std::holds_alternative<AtomKey>(key)) {
+    if (std::holds_alternative<AtomKey>(key)) {
         return detail::atom_key_from_document(doc, key_type);
-    }
-    else {
-        return detail::ref_key_from_document(doc,key_type);
+    } else {
+        return detail::ref_key_from_document(doc, key_type);
     }
 }
 
-template <typename KeyType>
-void add_common_key_values(bsoncxx::builder::basic::document& basic_builder, const KeyType& key) {
+template<typename KeyType>
+static void add_common_key_values(bsoncxx::builder::basic::document& basic_builder, const KeyType& key) {
     using namespace bsoncxx::builder::basic;
     using namespace mongocxx;
     using namespace bsoncxx;
@@ -96,55 +94,52 @@ void add_common_key_values(bsoncxx::builder::basic::document& basic_builder, con
     basic_builder.append(kvp("key_type", types::b_int32{static_cast<int32_t>(key.type())}));
     basic_builder.append(kvp("key", fmt::format("{}", key).c_str()));
 
-    if(std::holds_alternative<std::string>(key.id()))
+    if (std::holds_alternative<std::string>(key.id()))
         basic_builder.append(kvp("stream_id", std::get<StringId>(key.id())));
     else
         basic_builder.append(kvp("stream_id", types::b_int64{int64_t(std::get<NumericId>(key.id()))}));
 }
 
-void add_atom_key_values(bsoncxx::builder::basic::document& basic_builder, const AtomKey& key) {
+static void add_atom_key_values(bsoncxx::builder::basic::document& basic_builder, const AtomKey& key) {
     using namespace bsoncxx::builder::basic;
     using namespace mongocxx;
     using namespace bsoncxx;
     using builder::stream::document;
 
-    basic_builder.append(kvp("version_id",types::b_int64{int64_t(key.version_id())}));
+    basic_builder.append(kvp("version_id", types::b_int64{int64_t(key.version_id())}));
     basic_builder.append(kvp("creation_ts", types::b_int64{int64_t(key.creation_ts())}));
     basic_builder.append(kvp("content_hash", types::b_int64{int64_t(key.content_hash())}));
 
-
     auto index_type = arcticdb::stream::get_index_value_type(key);
     basic_builder.append(kvp("index_type", types::b_int32{static_cast<int32_t>(index_type)}));
-    if(index_type == IndexDescriptor::TIMESTAMP) {
+    if (index_type == IndexDescriptorImpl::Type::TIMESTAMP) {
         basic_builder.append(kvp("start_time", types::b_int64{int64_t(std::get<NumericId>(key.start_index()))}));
         basic_builder.append(kvp("end_time", types::b_int64{int64_t(std::get<NumericId>(key.end_index()))}));
-    } else
-    {
+    } else {
         basic_builder.append(kvp("start_key", std::get<StringId>(key.start_index())));
         basic_builder.append(kvp("end_key", std::get<StringId>(key.end_index())));
     }
 }
 
-auto build_document(storage::KeySegmentPair &kv) {
+static auto build_document(storage::KeySegmentPair& kv) {
     using namespace bsoncxx::builder::basic;
     using namespace mongocxx;
     using namespace bsoncxx;
     using builder::stream::document;
 
-    const auto &key = kv.variant_key();
-    const auto &segment = kv.segment();
-    const auto hdr_size = segment.segment_header_bytes_size();
-    const auto total_size = segment.total_segment_size(hdr_size);
+    const auto& key = kv.variant_key();
+    Segment& segment = *kv.segment_ptr();
+    const auto total_size = segment.calculate_size();
     /*thread_local*/ std::vector<uint8_t> buffer{};
     buffer.resize(total_size);
     bsoncxx::types::b_binary data = {};
-    kv.segment().write_to(buffer.data(), hdr_size);
+    segment.write_to(buffer.data());
     data.size = uint32_t(total_size);
     data.bytes = buffer.data();
 
     bsoncxx::builder::basic::document basic_builder{};
-    std::visit([&] (const auto& k) { add_common_key_values(basic_builder, k); }, key);
-    if(std::holds_alternative<AtomKey>(key)) {
+    std::visit([&](const auto& k) { add_common_key_values(basic_builder, k); }, key);
+    if (std::holds_alternative<AtomKey>(key)) {
         add_atom_key_values(basic_builder, std::get<AtomKey>(key));
     }
 
@@ -153,71 +148,61 @@ auto build_document(storage::KeySegmentPair &kv) {
 
     return basic_builder.extract();
 }
-} //namespace detail
+} // namespace detail
 
 class MongoClientImpl {
     using Config = arcticdb::proto::mongo_storage::Config;
 
-    std::string get_connection_string(
-        std::string uri,
-        uint64_t min_pool_size,
-        uint64_t max_pool_size,
-        uint64_t selection_timeout_ms) {
-        return fmt::format("{}&minPoolSize={}&maxPoolSize={}&serverSelectionTimeoutMS={}",
-            uri, min_pool_size, max_pool_size, selection_timeout_ms);
+    static std::string get_connection_string(
+            std::string uri, uint64_t min_pool_size, uint64_t max_pool_size, uint64_t selection_timeout_ms
+    ) {
+        const auto uri_options = mongocxx::uri(uri).options();
+        if (uri_options.find("minPoolSize") == uri_options.end())
+            uri += fmt::format("&minPoolSize={}", min_pool_size);
+        if (uri_options.find("maxPoolSize") == uri_options.end())
+            uri += fmt::format("&maxPoolSize={}", max_pool_size);
+        if (uri_options.find("serverSelectionTimeoutMS") == uri_options.end())
+            uri += fmt::format("&serverSelectionTimeoutMS={}", selection_timeout_ms);
+        return uri;
     }
 
   public:
     explicit MongoClientImpl(
-        const Config& config,
-        uint64_t min_pool_size,
-        uint64_t max_pool_size,
-        uint64_t selection_timeout_ms
-        ) :
+            const Config& config, uint64_t min_pool_size, uint64_t max_pool_size, uint64_t selection_timeout_ms
+    ) :
+        instance_(MongoInstance::instance()),
         connection_string_(get_connection_string(config.uri(), min_pool_size, max_pool_size, selection_timeout_ms)),
-        pool_(mongocxx::uri(connection_string_)){
-}
+        pool_(mongocxx::uri(connection_string_)),
+        client_retry_wait_min_ms_(ConfigsMap::instance()->get_int("MongoClient.RetryWaitMinMs", 100)),
+        client_retry_wait_max_ms_(ConfigsMap::instance()->get_int("MongoClient.RetryWaitMaxMs", 2000)) {}
 
-    void write_segment(
-        const std::string &database_name,
-        const std::string &collection_name,
-        storage::KeySegmentPair&& kv);
-
-    void update_segment(
-        const std::string &database_name,
-        const std::string &collection_name,
-        storage::KeySegmentPair&& kv,
-        bool upsert);
-
-    storage::KeySegmentPair read_segment(
-        const std::string &database_name,
-        const std::string &collection_name,
-        const  entity::VariantKey &key);
-
-    void remove_keyvalue(
-        const std::string &database_name,
-        const std::string &collection_name,
-        const  entity::VariantKey &key);
-
-    void iterate_type(
-        const std::string &database_name,
-        const std::string &collection_name,
-        KeyType key_type,
-        folly::Function<void(entity::VariantKey &&)>&& visitor,
-        const std::optional<std::string> &prefix
+    bool write_segment(
+            const std::string& database_name, const std::string& collection_name, storage::KeySegmentPair& key_seg
     );
 
-    void ensure_collection(
-        std::string_view database_name,
-        std::string_view collection_name);
+    UpdateResult update_segment(
+            const std::string& database_name, const std::string& collection_name, storage::KeySegmentPair& key_seg,
+            bool upsert
+    );
 
-    void drop_collection(
-            std::string database_name,
-            std::string collection_name);
+    std::optional<KeySegmentPair> read_segment(
+            const std::string& database_name, const std::string& collection_name, const entity::VariantKey& key
+    );
 
-    bool key_exists(const std::string &database_name,
-                                     const std::string &collection_name,
-                                     const  entity::VariantKey &key);
+    DeleteResult remove_keyvalue(
+            const std::string& database_name, const std::string& collection_name, const entity::VariantKey& key
+    );
+
+    std::vector<VariantKey> list_keys(
+            const std::string& database_name, const std::string& collection_name, KeyType key_type,
+            const std::optional<std::string>& prefix
+    );
+
+    void drop_collection(std::string database_name, std::string collection_name);
+
+    bool key_exists(
+            const std::string& database_name, const std::string& collection_name, const entity::VariantKey& key
+    );
 
     MongoClientImpl(const MongoClientImpl&) = delete;
     MongoClientImpl(MongoClientImpl&&) = delete;
@@ -226,210 +211,240 @@ class MongoClientImpl {
 
   private:
     auto get_client() {
-        auto instance = MongoInstance::instance();
+        auto try_get = [&]() { return pool_.acquire(); };
 
-        auto try_get = [&]() {
-            return pool_.acquire();
-        };
-
-        auto client = ExponentialBackoff<std::runtime_error>(100, 2000).go(std::move(try_get));
+        auto client = ExponentialBackoff<std::runtime_error>(client_retry_wait_min_ms_, client_retry_wait_max_ms_)
+                              .go(std::move(try_get));
         util::check(bool(client), "Pool did not return a client");
         return client;
     }
 
+    // It is important for the MongoInstance to be first so that it gets destructed last.
+    std::shared_ptr<MongoInstance> instance_;
     std::string connection_string_;
     mongocxx::pool pool_;
+    uint32_t client_retry_wait_min_ms_;
+    uint32_t client_retry_wait_max_ms_;
+
+    auto retry_mongo_operation(auto&& op, std::string_view object_name) {
+        return ExponentialBackoff<MongoRetryableException>(client_retry_wait_min_ms_, client_retry_wait_max_ms_)
+                .go([&]() {
+                    try {
+                        return op();
+                    } catch (const mongocxx::operation_exception& e) {
+                        raise_mongo_server_exception(e, object_name);
+                        throw;
+                    }
+                });
+    }
 };
 
-void MongoClientImpl::write_segment(const std::string &database_name,
-                                    const std::string &collection_name,
-                                    storage::KeySegmentPair &&kv) {
+void raise_mongo_server_exception(const mongocxx::operation_exception& e, std::string_view object_name) {
+    // error code is overloaded; It may belong to the server, mongoc, or libmongocrypt
+    // https://jira.mongodb.org/browse/CXX-834
+    if (const auto& category = e.code().category(); category == mongocxx::server_error_category()) {
+        auto mongo_error_suffix = get_mongo_error_suffix(e, object_name);
+        raise<ErrorCode::E_MONGO_RETRYABLE>(
+                fmt::format("Mongo Server Error: {} {} {}", mongo_error_suffix, category.name(), e.code().message())
+        );
+    }
+}
+
+bool MongoClientImpl::write_segment(
+        const std::string& database_name, const std::string& collection_name, storage::KeySegmentPair& key_seg
+) {
     using namespace bsoncxx::builder::stream;
     using bsoncxx::builder::stream::document;
     ARCTICDB_SUBSAMPLE(MongoStorageWriteGetClient, 0)
     auto client = get_client();
 
     ARCTICDB_SUBSAMPLE(MongoStorageWriteBuildDoc, 0)
-    auto doc = detail::build_document(kv);
+    auto doc = detail::build_document(key_seg);
 
-    ARCTICDB_SUBSAMPLE(MongoStorageWriteGetCol, 0)
-    mongocxx::database database = client->database(database_name.c_str());
-    auto collection = database[collection_name];
+    auto mongo_operation = [&, &key_seg = std::as_const(key_seg), &doc = std::as_const(doc)]() {
+        ARCTICDB_SUBSAMPLE(MongoStorageWriteGetCol, 0)
+        mongocxx::database database = client->database(database_name.c_str());
+        auto collection = database[collection_name];
 
-    ARCTICDB_SUBSAMPLE(MongoStorageWriteInsertOne, 0)
-    if(std::holds_alternative<RefKey>(kv.variant_key())) {
-        mongocxx::model::replace_one replace{document{} << "key" << fmt::format("{}", kv.ref_key()) << finalize, doc.view()};
-        replace.upsert(true);
-        auto bulk_write = collection.create_bulk_write();
-        bulk_write.append(replace);
-        auto result = bulk_write.execute();
-        util::check(bool(result), "Mongo error while putting key {}", kv.key_view());
-    } else {
-        auto result = collection.insert_one(doc.view());
-        util::check(bool(result), "Mongo error while putting key {}", kv.key_view());
-    }
+        ARCTICDB_SUBSAMPLE(MongoStorageWriteInsertOne, 0)
+        ARCTICDB_DEBUG(
+                log::storage(), "Mongo client writing data with key {}", variant_key_view(key_seg.variant_key())
+        );
+        if (std::holds_alternative<RefKey>(key_seg.variant_key())) {
+            mongocxx::model::replace_one replace{
+                    document{} << "key" << fmt::format("{}", key_seg.ref_key()) << finalize, doc.view()
+            };
+            replace.upsert(true);
+            auto bulk_write = collection.create_bulk_write();
+            bulk_write.append(replace);
+            return bulk_write.execute().has_value();
+        } else {
+            return collection.insert_one(doc.view()).has_value();
+        }
+    };
+
+    return retry_mongo_operation(std::move(mongo_operation), key_seg.key_view());
 }
 
-void MongoClientImpl::update_segment(const std::string &database_name,
-                                    const std::string &collection_name,
-                                    storage::KeySegmentPair &&kv,
-                                    bool upsert) {
+UpdateResult MongoClientImpl::update_segment(
+        const std::string& database_name, const std::string& collection_name, storage::KeySegmentPair& key_seg,
+        bool upsert
+) {
     using namespace bsoncxx::builder::stream;
     using bsoncxx::builder::stream::document;
     ARCTICDB_SUBSAMPLE(MongoStorageUpdateGetClient, 0)
     auto client = get_client();
 
     ARCTICDB_SUBSAMPLE(MongoStorageUpdateBuildDoc, 0)
-    auto doc = detail::build_document(kv);
-
-    ARCTICDB_SUBSAMPLE(MongoStorageUpdateGetCol, 0)
-    mongocxx::database database = client->database(database_name.c_str());
-    auto collection = database[collection_name];
-
+    auto doc = detail::build_document(key_seg);
     ARCTICDB_SUBSAMPLE(MongoStorageUpdateInsertOne, 0)
-    mongocxx::model::replace_one replace{document{} << "key" << fmt::format("{}", kv.variant_key()) << finalize, doc.view()};
+    mongocxx::model::replace_one replace{
+            document{} << "key" << fmt::format("{}", key_seg.variant_key()) << finalize, doc.view()
+    };
     replace.upsert(upsert);
-    auto bulk_write = collection.create_bulk_write();
-    bulk_write.append(replace);
-    auto result = bulk_write.execute();
-    util::check(bool(result), "Mongo error while updating key {}", kv.key_view());
-    util::check(upsert || result->modified_count() > 0, "update called with upsert=false but key does not exist");
+
+    auto mongo_operation = [&, &replace = std::as_const(replace)]() {
+        ARCTICDB_SUBSAMPLE(MongoStorageUpdateGetCol, 0)
+        mongocxx::database database = client->database(database_name.c_str());
+        auto collection = database[collection_name];
+
+        auto bulk_write = collection.create_bulk_write();
+        bulk_write.append(replace);
+        auto execute_result = bulk_write.execute();
+        return UpdateResult{execute_result ? std::optional<int>(execute_result->modified_count()) : std::nullopt};
+    };
+
+    return retry_mongo_operation(std::move(mongo_operation), key_seg.key_view());
 }
 
-storage::KeySegmentPair MongoClientImpl::read_segment(const std::string &database_name,
-                                                   const std::string &collection_name,
-                                                   const  entity::VariantKey &key) {
+std::optional<KeySegmentPair> MongoClientImpl::read_segment(
+        const std::string& database_name, const std::string& collection_name, const entity::VariantKey& key
+) {
     using namespace bsoncxx::builder::stream;
     using bsoncxx::builder::stream::document;
     ARCTICDB_SUBSAMPLE(MongoStorageReadGetClient, 0)
 
+    ARCTICDB_SUBSAMPLE(MongoStorageReadFindOne, 0)
+    const auto stream_id = variant_key_id(key);
+    if (StorageFailureSimulator::instance()->configured())
+        StorageFailureSimulator::instance()->go(FailureType::READ);
+
     auto client = get_client();
 
-    ARCTICDB_SUBSAMPLE(MongoStorageReadGetCol, 0)
-    auto database = client->database(database_name); //TODO maybe cache
-    auto collection = database[collection_name];
+    auto mongo_operation = [&, &key = std::as_const(key)]() -> std::optional<KeySegmentPair> {
+        ARCTICDB_SUBSAMPLE(MongoStorageReadGetCol, 0)
+        auto database = client->database(database_name); // TODO maybe cache
+        auto collection = database[collection_name];
 
-    try {
-        ARCTICDB_SUBSAMPLE(MongoStorageReadFindOne, 0)
-        auto stream_id = variant_key_id(key);
-        if(StorageFailureSimulator::instance()->configured())
-            StorageFailureSimulator::instance()->go(FailureType::READ);
-
-        auto result = collection.find_one(document{} << "key" << fmt::format("{}", key) << "stream_id" <<
-                                                                                                       fmt::format("{}", stream_id) << finalize);
-        if (result) {
-            const auto &doc = result->view();
+        if (auto find_result = collection.find_one(
+                    document{} << "key" << fmt::format("{}", key) << "stream_id" << fmt::format("{}", stream_id)
+                               << finalize
+            );
+            find_result) {
+            const auto& doc = find_result->view();
             auto size = doc["total_size"].get_int64().value;
-            entity::VariantKey stored_key{ detail::variant_key_from_document(doc, key) };
+            entity::VariantKey stored_key{detail::variant_key_from_document(doc, key)};
             util::check(stored_key == key, "Key mismatch: {} != {}");
             return storage::KeySegmentPair(
                     std::move(stored_key),
-                    Segment::from_bytes(const_cast<uint8_t *>(result->view()["data"].get_binary().bytes), std::size_t(size), true)
+                    Segment::from_bytes(
+                            const_cast<uint8_t*>(find_result->view()["data"].get_binary().bytes),
+                            std::size_t(size),
+                            true
+                    )
             );
         } else {
-            // find_one returned nothing, if this was an exception it would fall through to the catch below.
-            throw std::runtime_error(fmt::format("Missing key in mongo: {} for stream_id: {}", key, stream_id));
+            // find_one returned nothing, returns null_opt which would be handled by the caller to throw a
+            // KeyNotFoundException
+            return std::nullopt;
         }
-    }
-    catch(const std::exception& ex) {
-        log::storage().info("Segment read error: {}", ex.what());
-        throw storage::KeyNotFoundException{Composite<VariantKey>{VariantKey{key}}};
-    }
+    };
+
+    return retry_mongo_operation(std::move(mongo_operation), variant_key_view(key));
 }
 
-bool MongoClientImpl::key_exists(const std::string &database_name,
-                                                      const std::string &collection_name,
-                                                      const  entity::VariantKey &key) {
+bool MongoClientImpl::key_exists(
+        const std::string& database_name, const std::string& collection_name, const entity::VariantKey& key
+) {
     using namespace bsoncxx::builder::stream;
     using bsoncxx::builder::stream::document;
     ARCTICDB_SUBSAMPLE(MongoStorageReadGetClient, 0)
 
     auto client = get_client();
 
-    ARCTICDB_SUBSAMPLE(MongoStorageKeyExists, 0)
-    auto database = client->database(database_name); //TODO maybe cache
-    auto collection = database[collection_name];
+    auto mongo_operation = [&]() {
+        ARCTICDB_SUBSAMPLE(MongoStorageKeyExists, 0)
+        auto database = client->database(database_name); // TODO maybe cache
+        auto collection = database[collection_name];
 
-    try {
         ARCTICDB_SUBSAMPLE(MongoStorageKeyExistsFindOne, 0)
-        auto result = collection.find_one(document{} << "key" << fmt::format("{}", key) << finalize);
-        return static_cast<bool>(result);
-    }
-    catch(const std::exception& ex) {
-        log::storage().error(fmt::format("Key exists error: {}", ex.what()));
-        throw;
-    }
+        return static_cast<bool>(collection.find_one(document{} << "key" << fmt::format("{}", key) << finalize));
+    };
+    return retry_mongo_operation(std::move(mongo_operation), variant_key_view(key));
 }
 
-
-void MongoClientImpl::remove_keyvalue(const std::string &database_name,
-                                                 const std::string &collection_name,
-                                                 const entity::VariantKey &key) {
+DeleteResult MongoClientImpl::remove_keyvalue(
+        const std::string& database_name, const std::string& collection_name, const entity::VariantKey& key
+) {
     using namespace bsoncxx::builder::stream;
     using bsoncxx::builder::stream::document;
     ARCTICDB_SUBSAMPLE(MongoStorageRemoveGetClient, 0)
 
     auto client = get_client();
-    auto database = client->database(database_name); //TODO cache
-    auto collection = database[collection_name];
-    ARCTICDB_SUBSAMPLE(MongoStorageRemoveGetCol, 0)
-    mongocxx::stdx::optional<mongocxx::result::delete_result> result;
-    if (std::holds_alternative<RefKey>(key)) {
-        result = collection.delete_many(document{} << "key" << fmt::format("{}", key) << "stream_id" <<
-                                                   fmt::format("{}", variant_key_id(key)) << finalize);
-    } else {
-        result = collection.delete_one(document{} << "key" << fmt::format("{}", key) << "stream_id" <<
-                                                  fmt::format("{}", variant_key_id(key)) << finalize);
-    }
-    ARCTICDB_SUBSAMPLE(MongoStorageRemoveDelOne, 0)
-    if (result) {
-        std::int32_t deleted_count = result->deleted_count();
-        util::warn(deleted_count == 1, "Expect to delete a single document with key {}",
-                   key); // possible values are 0 and 1 here when returned from delete_one
-    } else
-        throw std::runtime_error(fmt::format("Mongo error deleting data for key {}", key));
 
+    auto mongo_operation = [&, &key = std::as_const(key)]() {
+        auto database = client->database(database_name); // TODO cache
+        auto collection = database[collection_name];
+        ARCTICDB_SUBSAMPLE(MongoStorageRemoveGetCol, 0)
+        mongocxx::stdx::optional<mongocxx::result::delete_result> delete_result;
+        if (std::holds_alternative<RefKey>(key)) {
+            delete_result = collection.delete_many(
+                    document{} << "key" << fmt::format("{}", key) << "stream_id"
+                               << fmt::format("{}", variant_key_id(key)) << finalize
+            );
+        } else {
+            delete_result = collection.delete_one(
+                    document{} << "key" << fmt::format("{}", key) << "stream_id"
+                               << fmt::format("{}", variant_key_id(key)) << finalize
+            );
+        }
+        ARCTICDB_SUBSAMPLE(MongoStorageRemoveDelOne, 0)
+        return DeleteResult{delete_result ? std::optional<int>(delete_result->deleted_count()) : std::nullopt};
+    };
+    return retry_mongo_operation(std::move(mongo_operation), variant_key_view(key));
 }
 
-void MongoClientImpl::iterate_type(const std::string &database_name,
-                               const std::string &collection_name,
-                               KeyType key_type,
-                               folly::Function<void(entity::VariantKey &&)>&& visitor,
-                               const std::optional<std::string> &prefix
-                               ) {
+std::vector<VariantKey> MongoClientImpl::list_keys(
+        const std::string& database_name, const std::string& collection_name, KeyType key_type,
+        const std::optional<std::string>& prefix
+) {
     using namespace bsoncxx::builder::stream;
     using bsoncxx::builder::stream::document;
     ARCTICDB_SUBSAMPLE(MongoStorageItTypeGetClient, 0)
     auto client = get_client();
-    ARCTICDB_SUBSAMPLE(MongoStorageItTypeGetCol, 0)
-    auto collection = client->database(database_name)[collection_name];
-    ARCTICDB_SUBSAMPLE(MongoStorageItTypeFindAll, 0)
-    bool has_prefix = prefix.has_value() && (!prefix.value().empty());
-    auto cursor =  has_prefix ?
-            collection.find(document{} << "stream_id" << prefix.value() << finalize):
-            collection.find({});
 
-    for (auto &doc : cursor) {
-        if(!is_ref_key_class(key_type)) {
-            auto key = detail::atom_key_from_document(doc, key_type);
-            visitor(std::move(key));
-        }
-        else {
-            auto key = detail::ref_key_from_document(doc, key_type);
-            visitor(std::move(key));
-        }
-        ARCTICDB_SUBSAMPLE(MongoStorageItTypeNext, 0)
-    }
-}
+    auto mongo_operation = [&, key_type, &prefix = std::as_const(prefix)]() {
+        std::vector<VariantKey> keys;
+        ARCTICDB_SUBSAMPLE(MongoStorageItTypeGetCol, 0)
+        auto collection = client->database(database_name)[collection_name];
+        ARCTICDB_SUBSAMPLE(MongoStorageItTypeFindAll, 0)
+        bool has_prefix = prefix.has_value() && (!prefix->empty());
+        auto cursor =
+                has_prefix ? collection.find(document{} << "stream_id" << *prefix << finalize) : collection.find({});
 
-void MongoClientImpl::ensure_collection(std::string_view database_name, std::string_view collection_name) {
-    using bsoncxx::builder::stream::document;
-    using bsoncxx::builder::stream::finalize;
-    auto client = get_client();
-    auto database = client->database(database_name.data());
-    auto col = database.create_collection(collection_name.data());
-    auto index_specification = document{} << "key" << 1 << finalize;
-    col.create_index(std::move(index_specification));
+        for (auto& doc : cursor) {
+            VariantKey key;
+            if (!is_ref_key_class(key_type))
+                key = detail::atom_key_from_document(doc, key_type);
+            else
+                key = detail::ref_key_from_document(doc, key_type);
+            keys.emplace_back(key);
+            ARCTICDB_SUBSAMPLE(MongoStorageItTypeNext, 0)
+        }
+        return keys;
+    };
+    auto object_name = prefix.has_value() ? fmt::format("prefix:{}", *prefix) : "all_keys";
+    return retry_mongo_operation(std::move(mongo_operation), object_name);
 }
 
 void MongoClientImpl::drop_collection(std::string database_name, std::string collection_name) {
@@ -440,9 +455,10 @@ void MongoClientImpl::drop_collection(std::string database_name, std::string col
     try {
         auto collection = client->database(database_name)[collection_name];
         collection.drop();
-    } catch (const std::exception &e) {
-        log::storage().info("Got an exception from Mongo: {} when trying to delete: {}:{}",
-                            e.what(), database_name, collection_name);
+    } catch (const std::exception& e) {
+        log::storage().info(
+                "Got an exception from Mongo: {} when trying to delete: {}:{}", e.what(), database_name, collection_name
+        );
     }
 }
 
@@ -451,62 +467,57 @@ void MongoClientImpl::drop_collection(std::string database_name, std::string col
  * rather promiscuous namespace usage.
  */
 MongoClient::MongoClient(
-    const Config& config,
-    uint64_t min_pool_size,
-    uint64_t max_pool_size,
-    uint64_t selection_timeout_ms) :
+        const Config& config, uint64_t min_pool_size, uint64_t max_pool_size, uint64_t selection_timeout_ms
+) :
     client_(new MongoClientImpl(config, min_pool_size, max_pool_size, selection_timeout_ms)) {}
 
-MongoClient::~MongoClient() {
-    delete client_;
+MongoClient::~MongoClient() { delete client_; }
+
+bool MongoClient::write_segment(
+        const std::string& database_name, const std::string& collection_name, storage::KeySegmentPair& key_seg
+) {
+    return client_->write_segment(database_name, collection_name, key_seg);
 }
 
-void MongoClient::write_segment(const std::string &database_name,
-                                 const std::string &collection_name,
-                                 storage::KeySegmentPair &&kv) {
-    client_->write_segment(database_name, collection_name, std::move(kv));
+UpdateResult MongoClient::update_segment(
+        const std::string& database_name, const std::string& collection_name, storage::KeySegmentPair& key_seg,
+        bool upsert
+) {
+    return client_->update_segment(database_name, collection_name, key_seg, upsert);
 }
 
-void MongoClient::update_segment(const std::string &database_name,
-                                const std::string &collection_name,
-                                storage::KeySegmentPair &&kv,
-                                bool upsert) {
-    client_->update_segment(database_name, collection_name, std::move(kv), upsert);
-}
-
-storage::KeySegmentPair MongoClient::read_segment(const std::string &database_name,
-                                             const std::string &collection_name,
-                                             const entity::VariantKey &key) {
+std::optional<KeySegmentPair> MongoClient::read_segment(
+        const std::string& database_name, const std::string& collection_name, const entity::VariantKey& key
+) {
     return client_->read_segment(database_name, collection_name, key);
 }
 
-void MongoClient::remove_keyvalue(const std::string &database_name,
-                                  const std::string &collection_name,
-                                  const entity::VariantKey &key) {
-    client_->remove_keyvalue(database_name, collection_name, key);
+DeleteResult MongoClient::remove_keyvalue(
+        const std::string& database_name, const std::string& collection_name, const entity::VariantKey& key
+) {
+    return client_->remove_keyvalue(database_name, collection_name, key);
 }
 
-void MongoClient::iterate_type(const std::string &database_name,
-                               const std::string &collection_name,
-                               KeyType key_type,
-                               folly::Function<void(entity::VariantKey &&)>&& visitor,
-                               const std::optional<std::string> &prefix
-                               ) {
-    client_->iterate_type(database_name, collection_name, key_type, std::move(visitor), prefix);
-}
-
-void MongoClient::ensure_collection(std::string_view database_name, std::string_view collection_name) {
-    client_->ensure_collection(database_name, collection_name);
+std::vector<VariantKey> MongoClient::list_keys(
+        const std::string& database_name, const std::string& collection_name, KeyType key_type,
+        const std::optional<std::string>& prefix
+) {
+    return client_->list_keys(database_name, collection_name, key_type, prefix);
 }
 
 void MongoClient::drop_collection(std::string database_name, std::string collection_name) {
     client_->drop_collection(database_name, collection_name);
 }
 
-bool MongoClient::key_exists(const std::string &database_name,
-                                 const std::string &collection_name,
-                                 const  entity::VariantKey &key) {
+bool MongoClient::key_exists(
+        const std::string& database_name, const std::string& collection_name, const entity::VariantKey& key
+) {
     return client_->key_exists(database_name, collection_name, key);
 }
 
-} //namespace arcticdb::storage::mongo
+std::string get_mongo_error_suffix(const mongocxx::operation_exception& e, std::string_view object_name) {
+    auto error_code = e.code().value();
+    return fmt::format("MongoError#{}: {} for object {}", error_code, e.what(), object_name);
+}
+
+} // namespace arcticdb::storage::mongo

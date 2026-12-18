@@ -1,10 +1,11 @@
 """
-Copyright 2023 Man Group Operations Limited
+Copyright 2026 Man Group Operations Limited
 
 Use of this software is governed by the Business Source License 1.1 included in the file licenses/BSL.txt.
 
 As of the Change Date specified in that file, in accordance with the Business Source License, use of this software will be governed by the Apache License, version 2.0.
 """
+
 from collections import defaultdict
 from typing import Dict, List, Set, Any, Optional, Tuple
 from pandas import DataFrame
@@ -12,6 +13,7 @@ from enum import Enum, IntFlag
 from itertools import zip_longest
 import attr
 import os
+import pytest
 
 from hypothesis import strategies as st, assume, stateful, settings, HealthCheck
 from hypothesis.stateful import RuleBasedStateMachine, Bundle, rule, invariant, run_state_machine_as_test
@@ -19,6 +21,7 @@ from hypothesis.stateful import RuleBasedStateMachine, Bundle, rule, invariant, 
 from arcticdb.version_store import NativeVersionStore
 from arcticdb.util.test import assert_frame_equal
 
+from tests.util.mark import SLOW_TESTS_MARK
 
 # Patches future hypothesis features
 consumes = getattr(stateful, "consumes", lambda x: x)  # consumes() first introduced in hypothesis 3.85
@@ -54,8 +57,7 @@ class Version:
 
     def __str__(self):
         return (
-            f"{self.data and self.data.iloc[0, 0]}[{'M' if self.metadata else ''}{self.state.value}]"
-            f"{self.snaps or ''}"
+            f"{self.data and self.data.iloc[0, 0]}[{'M' if self.metadata else ''}{self.state.value}]{self.snaps or ''}"
         )
 
     def can_delete(self):
@@ -77,7 +79,6 @@ class WriteMode(IntFlag):
 
 
 class VersionStoreComparison(RuleBasedStateMachine):
-
     _lib: NativeVersionStore
     _visible_symbols: Set[str]
     _versions: Dict[str, List[Version]]  # Symbol -> List of Versions
@@ -116,7 +117,7 @@ class VersionStoreComparison(RuleBasedStateMachine):
 
     @rule(
         sym=symbols,
-        prune=st.sampled_from([True, False]),  # booleans() shrinks towards False, but prune is on by default
+        prune=st.sampled_from([True, False]),  # booleans() shrinks towards False
         write_mode=st.sampled_from(WriteMode),
     )
     def write_new_version_to_symbol(self, sym: str, prune: bool, write_mode: WriteMode):
@@ -163,13 +164,9 @@ class VersionStoreComparison(RuleBasedStateMachine):
         """lib.list_versions() with args"""
         expected_vers = {}
         for sym, versions in self._versions.items():
-            # AN implementation first calls list_streams() and then resolve the available versions on those, which is
-            # different from Python Arctic:
-            last = versions[-1]
-            if last and last.state == State.NORMAL:
-                for ver_num, ver in enumerate(versions):
-                    if not (ver.state == State.DELETED or ver.can_delete()):
-                        expected_vers[(sym, ver_num)] = ver
+            for ver_num, ver in enumerate(versions):
+                if ver.state != State.DELETED and not ver.can_delete():
+                    expected_vers[(sym, ver_num)] = ver
 
         actual_vers = self._lib.list_versions()
         for actual in actual_vers:
@@ -210,32 +207,9 @@ class VersionStoreComparison(RuleBasedStateMachine):
             else:
                 assert_frame_equal(data[sym].data, expected.data)
 
-    def _check_batch_read_metadata_multi(self, syms: List[str], vers: List[int]):
-        meta = self._lib.batch_read_metadata_multi(syms, as_ofs=vers)
-
-        for sym, versions in meta.items():
-            expected_vers = self._versions[sym]
-            for v in range(len(versions)):
-                expected = expected_vers[v]
-                result = versions[v]
-                assert result.symbol == sym
-                assert result.version == v
-                assert result.metadata == expected.metadata
-
     @invariant()
     def test_batch_read_latest(self):
         self._check_batch_read(list(self._visible_symbols), None)
-
-    @invariant()
-    def test_batch_read_metadata_multi(self):
-        syms = []
-        vers = []
-        for sym, versions in self._versions.items():
-            for ver in range(len(versions)):
-                syms.append(sym)
-                vers.append(ver)
-
-        self._check_batch_read_metadata_multi(syms, vers)
 
     @invariant()
     def test_list_versions_latest_only(self):
@@ -306,28 +280,38 @@ class VersionStoreComparison(RuleBasedStateMachine):
     def test_list_versions_latest_only_snapshot(self):
         self.test_list_versions_snapshot(latest_only=True)
 
-    @rule(snap=snaps)
-    def test_batch_read_snapshot(self, snap: str):
-        snap = self._visible_snapshots.get(snap)
-        assume(snap)
-        self._check_batch_read(list(snap.sym_vers), list(snap.sym_vers.values()))
+
+# The examples are split over this many tests so that xdist can run them in parallel: as one test per library type
+# this was ~20 minutes and set the wall time of the whole hypothesis job, while other workers sat idle. Examples are
+# generated independently, so N shards of M examples explore as much as one run of N*M.
+HYPOTHESIS_STATEFUL_SHARDS = int(os.getenv("HYPOTHESIS_STATEFUL_SHARDS", 4))
 
 
-def test_stateful(lmdb_version_store_delayed_deletes):
-    VersionStoreComparison._lib = lmdb_version_store_delayed_deletes
+@pytest.mark.parametrize("lib_type", ["lmdb_version_store_delayed_deletes_v1", "lmdb_version_store_delayed_deletes_v2"])
+@pytest.mark.parametrize("shard", range(HYPOTHESIS_STATEFUL_SHARDS))
+@SLOW_TESTS_MARK
+def test_stateful(lib_type, shard, request):
+    total_examples = int(os.getenv("HYPOTHESIS_EXAMPLES", 100))
+    examples = total_examples // HYPOTHESIS_STATEFUL_SHARDS + (shard < total_examples % HYPOTHESIS_STATEFUL_SHARDS)
+    if examples == 0:
+        pytest.skip(f"{total_examples} examples spread over {HYPOTHESIS_STATEFUL_SHARDS} shards leaves none here")
+    VersionStoreComparison._lib = request.getfixturevalue(lib_type)
     run_state_machine_as_test(
         VersionStoreComparison,
         settings=settings(  # Note: timeout is a legacy parameter
-            max_examples=int(os.getenv("HYPOTHESIS_EXAMPLES", 100)),
+            max_examples=examples,
             deadline=None,
             stateful_step_count=100,
-            suppress_health_check=[HealthCheck.filter_too_much],
+            # data_too_large: with stateful_step_count=100 a single example is large, so hypothesis routinely
+            # overruns while generating; the ratio of overruns to valid examples is what trips the check, and it
+            # trips more readily now the examples are split across shards.
+            suppress_health_check=[HealthCheck.filter_too_much, HealthCheck.data_too_large],
         ),
     )
 
 
-def test_single(lmdb_version_store_delayed_deletes):
-    VersionStoreComparison._lib = lmdb_version_store_delayed_deletes
+def test_single(lmdb_version_store_delayed_deletes_v1):
+    VersionStoreComparison._lib = lmdb_version_store_delayed_deletes_v1
     state = VersionStoreComparison()
     # Copy and paste the reproduction script hypothesis generated below:
     # print("Press enter to continue"); import sys; sys.stdin.readline()

@@ -1,11 +1,13 @@
 """
-Copyright 2023 Man Group Operations Limited
+Copyright 2026 Man Group Operations Limited
 
 Use of this software is governed by the Business Source License 1.1 included in the file licenses/BSL.txt.
 
 As of the Change Date specified in that file, in accordance with the Business Source License, use of this software will be governed by the Apache License, version 2.0.
 """
 
+import string
+from dataclasses import dataclass
 from typing import NamedTuple, Callable, Any, Optional
 from enum import Enum
 
@@ -14,15 +16,23 @@ import pandas as pd
 
 from arcticc.pb2.descriptors_pb2 import IndexDescriptor
 from arcticdb.version_store._common import TimeFrame
-
-from math import inf
+from arcticdb.util.test import unicode_symbols
 
 from hypothesis import settings, HealthCheck, strategies as st
 from hypothesis.extra.numpy import unsigned_integer_dtypes, integer_dtypes, floating_dtypes, from_dtype
+from hypothesis.extra.pandas import column, data_frames, range_indexes
 import hypothesis.extra.pandas as hs_pd
 
-
 _function_scoped_fixture = getattr(HealthCheck, "function_scoped_fixture", None)
+
+
+@dataclass
+class column_strategy:
+    name: str
+    dtype_strategy: Any = None
+    restrict_range: bool = False
+    min_value: Any = None
+    max_value: Any = None
 
 
 def use_of_function_scoped_fixtures_in_hypothesis_checked(fun):
@@ -52,46 +62,210 @@ def use_of_function_scoped_fixtures_in_hypothesis_checked(fun):
     return fun
 
 
-def non_infinite(x):
-    return -inf < x < inf
+def restricted_numeric_range(dtype):
+    # Stick within the size of an int32 so that multiplication still fits inside an int64
+    min_value = max(np.finfo(dtype).min if np.issubdtype(dtype, np.floating) else np.iinfo(dtype).min, -(2**31))
+    max_value = min(np.finfo(dtype).max if np.issubdtype(dtype, np.floating) else np.iinfo(dtype).max, 2**31)
+    return min_value, max_value
 
 
-def non_zero_and_non_infinite(x):
-    return non_infinite(x) and x != 0
-
-
-@st.composite
-def integral_type_strategies(draw):
-    return draw(from_dtype(draw(st.one_of([unsigned_integer_dtypes(), integer_dtypes()]))).filter(non_infinite))
-
-
-@st.composite
-def dataframes_with_names_and_dtypes(draw, names, dtype_strategy):
-    cols = [hs_pd.column(name, dtype=draw(dtype_strategy)) for name in names]
-    return draw(hs_pd.data_frames(cols, index=hs_pd.range_indexes()))
+# Use the platform endianness everywhere
+ENDIANNESS = "="
 
 
 @st.composite
-def numeric_type_strategies(draw):
+def signed_integral_type_strategies(draw):
+    return draw(from_dtype(draw(st.one_of([integer_dtypes(endianness=ENDIANNESS)]))))
+
+
+@st.composite
+def unsigned_integral_type_strategies(draw):
+    return draw(from_dtype(draw(st.one_of([unsigned_integer_dtypes(endianness=ENDIANNESS)]))))
+
+
+@st.composite
+def supported_integer_dtypes(draw):
+    return draw(st.one_of(unsigned_integer_dtypes(endianness=ENDIANNESS), integer_dtypes(endianness=ENDIANNESS)))
+
+
+@st.composite
+def supported_floating_dtypes(draw):
+    # Pandas comparison of float32 series to float64 values is buggy.
+    # Change float_dtypes sizes to include 32 if this is fixed https://github.com/pandas-dev/pandas/issues/59524
+    return draw(st.one_of(floating_dtypes(endianness=ENDIANNESS, sizes=[64])))
+
+
+@st.composite
+def supported_numeric_dtypes(draw):
+    # Pandas comparison of float32 series to float64 values is buggy.
+    # Change float_dtypes sizes to include 32 if this is fixed https://github.com/pandas-dev/pandas/issues/59524
     return draw(
-        from_dtype(draw(st.one_of([unsigned_integer_dtypes(), integer_dtypes(), floating_dtypes()]))).filter(
-            non_infinite
+        st.one_of(
+            unsigned_integer_dtypes(endianness=ENDIANNESS),
+            integer_dtypes(endianness=ENDIANNESS),
+            floating_dtypes(endianness=ENDIANNESS, sizes=[64]),
         )
     )
 
 
 @st.composite
-def non_zero_numeric_type_strategies(draw):
-    return draw(
-        from_dtype(draw(st.one_of([unsigned_integer_dtypes(), integer_dtypes(), floating_dtypes()]))).filter(
-            non_zero_and_non_infinite
-        )
-    )
+def signed_only_integer_dtypes(draw):
+    return draw(integer_dtypes(endianness=ENDIANNESS))
+
+
+@st.composite
+def small_nonneg_integer_type_strategies(draw):
+    """Generates numpy signed integer scalars in [0, 49]. Safe as pow exponents (output is always double)."""
+    dtype = draw(integer_dtypes(endianness=ENDIANNESS))
+    return draw(from_dtype(dtype, allow_nan=False, allow_infinity=False, min_value=0, max_value=49))
+
+
+@st.composite
+def supported_string_dtypes(draw):
+    return draw(st.just("object"))
 
 
 string_strategy = st.text(
     min_size=1, alphabet=st.characters(blacklist_characters="'\\", min_codepoint=32, max_codepoint=126)
 )
+
+
+@st.composite
+def dataframe_strategy(draw, column_strategies, min_size=0):
+    cols = []
+    for column_strat in column_strategies:
+        dtype = draw(column_strat.dtype_strategy)
+        if dtype == "object":
+            elements = string_strategy
+        else:
+            computed_min, computed_max = (
+                restricted_numeric_range(dtype) if column_strat.restrict_range else (None, None)
+            )
+            min_value = column_strat.min_value if column_strat.min_value is not None else computed_min
+            max_value = column_strat.max_value if column_strat.max_value is not None else computed_max
+            elements = from_dtype(
+                dtype,
+                allow_nan=False,
+                allow_infinity=False,
+                min_value=min_value,
+                max_value=max_value,
+            )
+        cols.append(column(column_strat.name, dtype=dtype, elements=elements))
+    return draw(data_frames(cols, index=range_indexes(min_size=min_size)))
+
+
+@st.composite
+def numeric_type_strategies(draw):
+    dtype = draw(supported_numeric_dtypes())
+    min_value, max_value = restricted_numeric_range(dtype)
+    return draw(
+        from_dtype(
+            dtype,
+            allow_nan=False,
+            allow_infinity=False,
+            min_value=min_value,
+            max_value=max_value,
+        )
+    )
+
+
+@st.composite
+def date(draw, min_date, max_date, unit="ns"):
+    """
+    Return a date between `min_date` and `max_date` using resolution `unit`.
+
+    Getting a diff in nanoseconds and then using it get an offset in that range is faster than using the numpy date
+    strategy. Using numpy's date strategy will also issue "too many failed filter operations" with a narrow date range
+
+    Note
+    --------
+    This way of generation will not generate np.NaT
+    """
+    if min_date == max_date:
+        return min_date
+
+    if isinstance(max_date, pd.Timestamp):
+        delta = int((max_date - min_date) / pd.Timedelta(1, unit=unit))
+    else:
+        delta = (max_date - min_date).astype(f"timedelta64[{unit}]").astype(np.int64)
+
+    unit_resolution = np.timedelta64(1, unit)
+    if delta < unit_resolution:
+        raise ValueError(
+            f"Error when generating date in range {min_date} {max_date}. Time delta in {unit}={delta} is less than the resolution of {unit}={unit_resolution}."
+        )
+    offset_from_start_in_ns = draw(st.integers(min_value=0, max_value=delta))
+    return min_date + np.timedelta64(offset_from_start_in_ns, unit)
+
+
+class DataframeStrategyIndexType(Enum):
+    ROWRANGE = "ROWRANGE"
+    DATETIME = "DATETIME"
+
+
+@st.composite
+def dataframe(
+    draw,
+    column_names,
+    column_dtypes,
+    min_date,
+    max_date,
+    index_name="index",
+    index_type=DataframeStrategyIndexType.DATETIME,
+):
+    assert index_name not in column_names, f"Column name '{index_name}' conflicts with index name"
+    if index_type == DataframeStrategyIndexType.DATETIME:
+        index = hs_pd.indexes(elements=date(min_date=min_date, max_date=max_date), min_size=1)
+    else:
+        index = hs_pd.range_indexes(min_size=1)
+    columns = []
+    for name, dtype in zip(column_names, column_dtypes):
+        if pd.api.types.is_integer_dtype(dtype):
+            # Cap the int size to be in the range of either (u)int32 or the range of the given dtype if it's smaller.
+            # There are two reasons to cap int size:
+            # 1. To avoid overflows (happens usually when the dtype is 64bit and sum aggregator is used)
+            # 2. When dynamic schema is used. If we use pd.concat([df1, df2]) on two dataframes which are using dynamic
+            #    schema segments, the columns which are missing in either df will become float64 in the result (so that
+            #    the missing values can be NaN), however, if int64 is used some values won't be represented correctly,
+            #    and the test will fail.
+            current_byte_size = np.dtype(dtype).itemsize
+            if current_byte_size <= 4:
+                type_info = np.iinfo(dtype)
+            else:
+                is_signed = pd.api.types.is_signed_integer_dtype(np.dtype(dtype))
+                capping_dtype = np.dtype("int32") if is_signed else np.dtype("uint32")
+                type_info = np.iinfo(capping_dtype)
+            min_value = type_info.min
+            max_value = type_info.max
+            columns.append(
+                hs_pd.column(name=name, elements=st.integers(min_value=min_value, max_value=max_value), dtype=dtype)
+            )
+        elif pd.api.types.is_float_dtype(dtype):
+            # The column will still be of the specified dtype (float32 or float64), but by asking hypothesis to generate
+            # 16-bit floats, we reduce overflows. Pandas use Kahan summation, which can sometimes yield a different
+            # result for overflows. Passing min_value and max_value will disable generation of NaN, -inf and
+            # inf, which are supposed to work and have to be tested.
+            columns.append(hs_pd.column(name=name, elements=st.floats(width=16), dtype=dtype))
+        elif pd.api.types.is_object_dtype(dtype):
+            # Object dtypes denote strings
+            columns.append(
+                hs_pd.column(
+                    name=name,
+                    dtype=dtype,
+                    elements=st.one_of(
+                        st.text(min_size=1, max_size=20, alphabet=string.ascii_letters + string.digits),  # ASCII
+                        st.text(min_size=1, max_size=20, alphabet=unicode_symbols()),  # Unicode
+                        st.just(np.nan),  # Missing value
+                        st.just(None),  # Missing value
+                    ),
+                )
+            )
+        else:
+            columns.append(hs_pd.column(name=name, dtype=dtype))
+    result = draw(hs_pd.data_frames(columns, index=index))
+    result.sort_index(inplace=True)
+    result.index.name = index_name
+    return result
 
 
 class FactoryReturn(NamedTuple):
@@ -127,6 +301,13 @@ def _day(d):
 
 
 def _dt_range(s, l):
+    # NOTE: When using Pandas < 2.0, `datetime64` _always_ has the nanosecond resolution,
+    # i.e. Pandas < 2.0 _always_ provides `datetime64[ns]` and ignores any other resolution.
+    # Yet, this has changed in Pandas 2.0 and other resolution can be used,
+    # i.e. Pandas 2.0 will also provides `datetime64[us]`, `datetime64[ms]` and `datetime64[s]`.
+    # See: https://pandas.pydata.org/docs/dev/whatsnew/v2.0.0.html#construction-with-datetime64-or-timedelta64-dtype-with-unsupported-resolution  # noqa: E501
+    # TODO: for the support of Pandas>=2.0, convert any `datetime` to `datetime64[ns]` before-hand and do not
+    # rely uniquely on the resolution-less 'M' specifier if it this doable.
     return np.arange(_day(s), _day(s + l)).astype("datetime64[ns]")
 
 
@@ -180,7 +361,7 @@ class InputFactories(_InputFactoryValues, Enum):
         ),
         _ROWCOUNT,
         "df",
-        "is_not_range_index",
+        "is_physically_stored",
     )
 
     DF_DTI = (

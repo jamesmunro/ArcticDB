@@ -1,91 +1,115 @@
-/* Copyright 2023 Man Group Operations Limited
+/* Copyright 2026 Man Group Operations Limited
  *
  * Use of this software is governed by the Business Source License 1.1 included in the file licenses/BSL.txt.
  *
- * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software will be governed by the Apache License, version 2.0.
+ * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software
+ * will be governed by the Apache License, version 2.0.
  */
 
 #pragma once
 
 #include <arcticdb/storage/storage.hpp>
-#include <arcticdb/storage/storage_factory.hpp>
-
-#include <arcticdb/entity/protobufs.hpp>
-
-#include <folly/String.h>
-#include <folly/Range.h>
-#include <arcticdb/util/composite.hpp>
-
-#include <third_party/lmdbxx/lmdb++.h>
+#include <arcticdb/util/pb_util.hpp>
+#include <arcticdb/storage/lmdb/lmdb_client_interface.hpp>
+#include <arcticdb/storage/lmdb/lmdb.hpp>
+#include <arcticdb/storage/lmdb/lmdb_error_handling.hpp>
 #include <filesystem>
+#include <string>
 
 namespace fs = std::filesystem;
 
 namespace arcticdb::storage::lmdb {
 
-class LmdbStorage final : public Storage<LmdbStorage> {
-
-    using Parent = Storage<LmdbStorage>;
-    friend Parent;
-
-  public:
-    using Config = arcticdb::proto::lmdb_storage::Config;
-
-    LmdbStorage(const LibraryPath &lib, OpenMode mode, const Config &conf);
-
-  protected:
-    void do_write(Composite<KeySegmentPair>&& kvs);
-
-    void do_update(Composite<KeySegmentPair>&& kvs, UpdateOpts opts);
-
-    template<class Visitor>
-    void do_read(Composite<VariantKey>&& ks, Visitor &&visitor, storage::ReadKeyOpts opts);
-
-    void do_remove(Composite<VariantKey>&& ks, RemoveOpts opts);
-
-    bool do_supports_prefix_matching() {
-        return false;
-    };
-
-    inline bool do_fast_delete();
-
-    template<class Visitor>
-    void do_iterate_type(KeyType key_type, Visitor &&visitor, const std::string &prefix);
-
-    bool do_key_exists(const VariantKey & key);
-
-    ::lmdb::env& env() { return *env_;  }
-
-private:
-    // _internal methods assume the write mutex is already held
-    void do_write_internal(Composite<KeySegmentPair>&& kvs, ::lmdb::txn& txn);
-    std::vector<VariantKey> do_remove_internal(Composite<VariantKey>&& ks, ::lmdb::txn& txn, RemoveOpts opts);
-
-    std::unique_ptr<std::mutex> write_mutex_;
-    std::unique_ptr<::lmdb::env> env_;
+struct LmdbInstance {
+    ::lmdb::env env_;
+    std::unordered_map<std::string, std::unique_ptr<::lmdb::dbi>> dbi_by_key_type_;
 };
 
-class LmdbStorageFactory final : public StorageFactory<LmdbStorageFactory> {
-    using Parent = StorageFactory<LmdbStorageFactory>;
-    friend Parent;
+/// Extra flags passed to mdb_env_open for every LMDB env, from LMDBStorage.ExtraFlags in ConfigsMap
+/// (env var ARCTICDB_LMDBStorage_ExtraFlags_int). Lets a process opt into e.g. MDB_WRITEMAP | MDB_NOSYNC without
+/// changing library configs, e.g. to avoid an fsync per commit on CI where durability is irrelevant. Passed at open
+/// rather than mdb_env_set_flags because MDB_WRITEMAP can only be set at open.
+unsigned int lmdb_extra_env_flags();
 
+class LmdbStorage final : public Storage {
   public:
     using Config = arcticdb::proto::lmdb_storage::Config;
-    using StorageType = LmdbStorage;
+    static void reset_warning_counter();
 
-    explicit LmdbStorageFactory(const Config &conf) :
-            conf_(conf), root_path_(conf.path().c_str()) {
-        if (!fs::exists(root_path_)) {
-            fs::create_directories(root_path_);
-        }
-    }
+    LmdbStorage(const LibraryPath& lib, OpenMode mode, const Config& conf);
+    LmdbStorage(LmdbStorage&& other) noexcept;
+    ~LmdbStorage() override;
+
+    std::string name() const final;
+
+    LmdbEnvDiagnostics diagnostics() { return lmdb_env_diagnostics(env()); }
+
   private:
-    auto do_create_storage(const LibraryPath &lib, OpenMode mode) {
-        return LmdbStorage(lib, mode, conf_);
-    }
+    ::lmdb::env* env_ptr() { return lmdb_instance_ ? &lmdb_instance_->env_ : nullptr; }
 
-    Config conf_;
-    fs::path root_path_;
+    void do_write(KeySegmentPair& key_seg) final;
+
+    void do_write_if_none(KeySegmentPair& kv [[maybe_unused]]) final {
+        storage::raise<ErrorCode::E_UNSUPPORTED_ATOMIC_OPERATION>("Atomic operations are only supported for s3 backend"
+        );
+    };
+
+    void do_update(KeySegmentPair& key_seg, UpdateOpts opts) final;
+
+    void do_read(VariantKey&& variant_key, const ReadVisitor& visitor, storage::ReadKeyOpts opts) final;
+
+    KeySegmentPair do_read(VariantKey&& variant_key, ReadKeyOpts) final;
+
+    void do_remove(VariantKey&& variant_key, RemoveOpts opts) final;
+
+    void do_remove(std::span<VariantKey> variant_keys, RemoveOpts opts) final;
+
+    bool do_supports_prefix_matching() const final { return false; };
+
+    SupportsAtomicWrites do_supports_atomic_writes() const final { return SupportsAtomicWrites::NO; }
+
+    inline bool do_fast_delete() final;
+
+    void cleanup() override;
+
+    bool do_iterate_type_until_match(KeyType key_type, const IterateTypePredicate& visitor, const std::string& prefix)
+            final;
+
+    bool do_key_exists(const VariantKey& key) final;
+
+    const std::set<char>& do_unsupported_library_chars() const final;
+
+    std::optional<char> do_verify_library_suffix(std::string_view path) const final;
+
+    ::lmdb::env& env();
+
+    ::lmdb::dbi& get_dbi(const std::string& db_name);
+
+    std::string do_key_path(const VariantKey&) const final { return {}; };
+
+    /// Checks the config map for LMDBStorage.WarnIfOpened and warns if the same LMDB path is opened more than once
+    /// by the same process based on it. LMDBStorage.WarnIfOpened has three values: none - don't warn, config (default)
+    /// warn only for the "base" config library to avoid spamming users, all - warn for any lmdb library opened more
+    /// than once.
+    void warn_if_lmdb_already_open() const;
+    void print_warning_if_lmdb_already_open() const;
+
+    // _internal methods assume the write mutex is already held
+    void do_write_internal(KeySegmentPair& key_seg, ::lmdb::txn& txn);
+    boost::container::small_vector<VariantKey, 1> do_remove_internal(
+            std::span<VariantKey> variant_key, ::lmdb::txn& txn, RemoveOpts opts
+    );
+    std::unique_ptr<std::mutex> write_mutex_;
+    std::shared_ptr<LmdbInstance> lmdb_instance_;
+
+    std::filesystem::path lib_dir_;
+
+    std::unique_ptr<LmdbClientWrapper> lmdb_client_;
+
+    // For log warning only
+    // Number of times an LMDB path has been opened. See also reinit_lmdb_warning.
+    // Opening an LMDB env over the same path twice in the same process is unsafe, so we warn the user about it.
+    inline static std::unordered_map<std::string, uint64_t> times_path_opened;
 };
 
 inline arcticdb::proto::storage::VariantStorage pack_config(const std::string& path) {
@@ -96,7 +120,4 @@ inline arcticdb::proto::storage::VariantStorage pack_config(const std::string& p
     return output;
 }
 
-}
-
-#define ARCTICDB_LMDB_STORAGE_H_
-#include <arcticdb/storage/lmdb/lmdb_storage-inl.hpp>
+} // namespace arcticdb::storage::lmdb

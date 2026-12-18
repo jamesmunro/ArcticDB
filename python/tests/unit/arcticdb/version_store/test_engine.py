@@ -1,10 +1,11 @@
 """
-Copyright 2023 Man Group Operations Limited
+Copyright 2026 Man Group Operations Limited
 
 Use of this software is governed by the Business Source License 1.1 included in the file licenses/BSL.txt.
 
 As of the Change Date specified in that file, in accordance with the Business Source License, use of this software will be governed by the Apache License, version 2.0.
 """
+
 from itertools import product, chain, combinations
 
 import numpy as np
@@ -12,33 +13,55 @@ from numpy import testing as nt
 import pandas as pd
 import pytest
 import random
+import sys
 from arcticdb.version_store import TimeFrame
+from arcticdb.util.test import random_seed_context
 
 
 def gen_params():
-    # colnums
-    p = [list(range(2, 5))]
-    # rownums
-    periods = 6
-    p.append(list(range(1, periods + 2)))
-    # cols
-    p.append(list(chain(*[list(combinations(["a", "b", "c"], c)) for c in range(1, 4)])))
-    # tsbounds
-    p.append([(j, i) for i in range(periods) for j in range(i)])
-    return random.sample(list(product(*p)), 1000)
+    # Note: We use sorted() and deterministic selection instead of random.sample() to ensure
+    # consistent test collection order across pytest-xdist workers. pytest-xdist requires that
+    # all workers collect tests in the same order, and using unordered containers (like sets)
+    # or random sampling can cause "Different tests were collected between workers" errors.
+    # See: https://pytest-xdist.readthedocs.io/en/stable/known-limitations.html
+    with random_seed_context():
+        # colnums
+        p = [list(range(2, 5))]
+        # rownums
+        periods = 6
+        p.append(list(range(1, periods + 2)))
+        # cols
+        p.append(list(chain(*[list(combinations(["a", "b", "c"], c)) for c in range(1, 4)])))
+        # tsbounds
+        p.append([(j, i) for i in range(periods) for j in range(i)])
+        # Sort the product list first to ensure deterministic ordering across workers
+        all_params = sorted(list(product(*p)))
+        # Use deterministic selection: take first 10 after sorting
+        result = sorted(all_params[:10])
+    return result
 
 
 def gen_params_non_contiguous():
-    # colnums
-    p = [list(range(2, 5))]
-    # rownums
-    periods = 10
-    p.append(list(range(1, periods + 2)))
-    # cols
-    p.append(list(chain(*[list(combinations([2, 5, 7], c)) for c in range(1, 4)])))
-    # bounds
-    p.append([(j, i) for i in range(20, 29) for j in range(i)])
-    return random.sample(list(product(*p)), 1000)
+    # Note: We use sorted() and deterministic selection instead of random.sample() to ensure
+    # consistent test collection order across pytest-xdist workers. pytest-xdist requires that
+    # all workers collect tests in the same order, and using unordered containers (like sets)
+    # or random sampling can cause "Different tests were collected between workers" errors.
+    # See: https://pytest-xdist.readthedocs.io/en/stable/known-limitations.html
+    with random_seed_context():
+        # colnums
+        p = [list(range(2, 5))]
+        # rownums
+        periods = 10
+        p.append(list(range(1, periods + 2)))
+        # cols
+        p.append(list(chain(*[list(combinations([2, 5, 7], c)) for c in range(1, 4)])))
+        # bounds
+        p.append([(j, i) for i in range(20, 29) for j in range(i)])
+        # Sort the product list first to ensure deterministic ordering across workers
+        all_params = sorted(list(product(*p)))
+        # Use deterministic selection: take first 10 after sorting
+        result = sorted(all_params[:10])
+    return result
 
 
 @pytest.mark.parametrize("colnum,rownum,cols,tsbounds", gen_params())

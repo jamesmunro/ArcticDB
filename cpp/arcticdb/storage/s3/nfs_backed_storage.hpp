@@ -1,89 +1,80 @@
-/* Copyright 2023 Man Group Operations Limited
+/* Copyright 2026 Man Group Operations Limited
  *
  * Use of this software is governed by the Business Source License 1.1 included in the file licenses/BSL.txt.
  *
- * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software will be governed by the Apache License, version 2.0.
+ * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software
+ * will be governed by the Apache License, version 2.0.
  */
 
 #pragma once
 
 #include <arcticdb/storage/storage.hpp>
-#include <arcticdb/storage/storage_factory.hpp>
-#include <arcticdb/log/log.hpp>
-#include <arcticdb/storage/s3/s3_utils.hpp>
 #include <arcticdb/entity/protobufs.hpp>
-#include <arcticdb/util/composite.hpp>
-#include <arcticdb/storage/s3/s3_client_accessor.hpp>
-#include <arcticdb/storage/s3/s3_storage.hpp>
 #include <arcticdb/storage/s3/s3_api.hpp>
+#include <arcticdb/storage/s3/s3_client_interface.hpp>
 
 namespace arcticdb::storage::nfs_backed {
 
-class NfsBackedStorage final : public Storage<NfsBackedStorage> {
-    using Parent = Storage<NfsBackedStorage>;
-    friend Parent;
-
-public:
-    friend class S3TestForwarder<NfsBackedStorage>;
-    friend class S3TestClientAccessor<NfsBackedStorage>;
+class NfsBackedStorage final : public Storage {
+  public:
     using Config = arcticdb::proto::nfs_backed_storage::Config;
 
-    NfsBackedStorage(const LibraryPath &lib, OpenMode mode, const Config &conf);
+    NfsBackedStorage(const LibraryPath& lib, OpenMode mode, const Config& conf);
 
-protected:
-    void do_write(Composite<KeySegmentPair>&& kvs);
+    std::string name() const final;
 
-    void do_update(Composite<KeySegmentPair>&& kvs, UpdateOpts opts);
+    bool supports_object_size_calculation() const final override;
 
-    template<class Visitor>
-    void do_read(Composite<VariantKey>&& ks, Visitor &&visitor, ReadKeyOpts opts);
+    std::optional<size_t> max_delete_batch_size() const final override;
 
-    void do_remove(Composite<VariantKey>&& ks, RemoveOpts opts);
+    s3::S3ClientInterface& client() { return *s3_client_; }
 
-    template<class Visitor>
-    void do_iterate_type(KeyType key_type, Visitor &&visitor, const std::string &prefix);
+  private:
+    void do_write(KeySegmentPair& key_seg) final;
 
-    bool do_key_exists(const VariantKey& key);
+    void do_write_if_none(KeySegmentPair& kv [[maybe_unused]]) final {
+        storage::raise<ErrorCode::E_NOT_IMPLEMENTED_BY_STORAGE>(
+                "do_write_if_none not implemented for NFS backed storage"
+        );
+    };
 
-    bool do_supports_prefix_matching() {
-        return true;
-    }
+    void do_update(KeySegmentPair& key_seg, UpdateOpts opts) final;
 
-    bool do_fast_delete() {
-        return false;
-    }
+    void do_read(VariantKey&& variant_key, const ReadVisitor& visitor, ReadKeyOpts opts) final;
 
-private:
-    auto& client() { return s3_client_; }
+    KeySegmentPair do_read(VariantKey&& variant_key, ReadKeyOpts opts) final;
+
+    void do_remove(VariantKey&& variant_key, RemoveOpts opts) final;
+
+    void do_remove(std::span<VariantKey> variant_keys, RemoveOpts opts) final;
+
+    bool do_iterate_type_until_match(KeyType key_type, const IterateTypePredicate& visitor, const std::string& prefix)
+            final;
+
+    void do_visit_object_sizes(KeyType key_type, const std::string& prefix, const ObjectSizesVisitor& visitor) final;
+
+    bool do_key_exists(const VariantKey& key) final;
+
+    bool do_supports_prefix_matching() const final { return true; }
+
+    SupportsAtomicWrites do_supports_atomic_writes() const final { return SupportsAtomicWrites::NEEDS_TEST; }
+
+    bool do_fast_delete() final { return false; }
+
+    std::string do_key_path(const VariantKey&) const final;
+
     const std::string& bucket_name() const { return bucket_name_; }
     const std::string& root_folder() const { return root_folder_; }
+    const std::string& region() const { return region_; }
 
-    std::shared_ptr<storage::s3::S3ApiInstance> s3_api_;
-    Aws::S3::S3Client s3_client_;
+    std::shared_ptr<s3::S3ApiInstance> s3_api_;
+    std::unique_ptr<storage::s3::S3ClientInterface> s3_client_;
     std::string root_folder_;
     std::string bucket_name_;
+    std::string region_;
 };
 
-class NfsBackedStorageFactory final : public StorageFactory<NfsBackedStorageFactory> {
-    using Parent = StorageFactory<NfsBackedStorageFactory>;
-    friend Parent;
-
-public:
-    using Config = arcticdb::proto::nfs_backed_storage::Config;
-    using StorageType = NfsBackedStorageFactory;
-
-    NfsBackedStorageFactory(const Config &conf) :
-        conf_(conf) {
-    }
-private:
-    auto do_create_storage(const LibraryPath &lib, OpenMode mode) {
-        return NfsBackedStorage(lib, mode, conf_);
-    }
-
-    Config conf_;
-};
-
-inline arcticdb::proto::storage::VariantStorage pack_config(const std::string &bucket_name) {
+inline arcticdb::proto::storage::VariantStorage pack_config(const std::string& bucket_name) {
     arcticdb::proto::storage::VariantStorage output;
     arcticdb::proto::nfs_backed_storage::Config cfg;
     cfg.set_bucket_name(bucket_name);
@@ -92,10 +83,8 @@ inline arcticdb::proto::storage::VariantStorage pack_config(const std::string &b
 }
 
 inline arcticdb::proto::storage::VariantStorage pack_config(
-    const std::string &bucket_name,
-    const std::string &credential_name,
-    const std::string &credential_key,
-    const std::string &endpoint
+        const std::string& bucket_name, const std::string& credential_name, const std::string& credential_key,
+        const std::string& endpoint
 ) {
     arcticdb::proto::storage::VariantStorage output;
     arcticdb::proto::nfs_backed_storage::Config cfg;
@@ -107,7 +96,9 @@ inline arcticdb::proto::storage::VariantStorage pack_config(
     return output;
 }
 
-} //namespace arcticdb::nfs_backed
+struct NfsBucketizer {
+    static std::string bucketize(const std::string& root_folder, const VariantKey& vk);
+    static size_t bucketize_length(KeyType key_type);
+};
 
-#define ARCTICDB_NFS_BACKED_STORAGE_H_
-#include <arcticdb/storage/s3/nfs_backed_storage-inl.hpp>
+} // namespace arcticdb::storage::nfs_backed

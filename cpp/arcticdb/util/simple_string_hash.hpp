@@ -1,8 +1,9 @@
-/* Copyright 2023 Man Group Operations Limited
+/* Copyright 2026 Man Group Operations Limited
  *
  * Use of this software is governed by the Business Source License 1.1 included in the file licenses/BSL.txt.
  *
- * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software will be governed by the Apache License, version 2.0.
+ * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software
+ * will be governed by the Apache License, version 2.0.
  */
 
 #pragma once
@@ -10,7 +11,7 @@
 // from https://en.wikipedia.org/wiki/MurmurHash
 
 namespace arcticdb {
-static inline uint32_t murmur_32_scramble(uint32_t k) {
+inline uint32_t murmur_32_scramble(uint32_t k) {
     k *= 0xcc9e2d51;
     k = (k << 15) | (k >> 17);
     k *= 0x1b873593;
@@ -19,7 +20,7 @@ static inline uint32_t murmur_32_scramble(uint32_t k) {
 
 // This is here so that we have deterministic hashing for keys.
 // If you change anything including the seed, you will break things.
-inline uint32_t murmur3_32(const std::string& str) {
+inline uint32_t murmur3_32(std::string_view str) {
     constexpr uint32_t seed = 0xbeef;
     uint32_t hash = seed;
     uint32_t k;
@@ -48,10 +49,11 @@ inline uint32_t murmur3_32(const std::string& str) {
     return hash;
 }
 
-inline size_t bucketize(const std::string& name, std::optional<size_t> num_buckets) {
+inline size_t bucketize(std::string_view name, const std::optional<size_t>& num_buckets) {
     auto hash = murmur3_32(name);
-    if (!num_buckets.has_value())
+    if (!num_buckets)
         return hash;
-    return hash % num_buckets.value();
+    return hash % *num_buckets;
 }
-}
+
+} // namespace arcticdb

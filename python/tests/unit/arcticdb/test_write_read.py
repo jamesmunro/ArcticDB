@@ -1,10 +1,11 @@
 """
-Copyright 2023 Man Group Operations Limited
+Copyright 2026 Man Group Operations Limited
 
 Use of this software is governed by the Business Source License 1.1 included in the file licenses/BSL.txt.
 
 As of the Change Date specified in that file, in accordance with the Business Source License, use of this software will be governed by the Apache License, version 2.0.
 """
+
 import pytest
 from arcticdb.supported_types import uint_types, int_types, numeric_types, get_data_type
 import numpy as np
@@ -60,7 +61,7 @@ def params(func, generator, label):
     ),
 )
 def test_simple_round_trip(a):
-    fields = [FieldDescriptor(TypeDescriptor(DataType.MICROS_UTC64, Dimension.Dim0), "time")]
+    fields = [FieldDescriptor(TypeDescriptor(DataType.NANOSECONDS_UTC64, Dimension.Dim0), "time")]
     dim = None
     if len(a.shape) == 1:
         dim = Dimension.Dim1

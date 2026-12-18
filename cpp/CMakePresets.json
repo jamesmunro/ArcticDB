@@ -5,16 +5,75 @@
       "name": "common",
       "hidden": true,
       "description": "OS-agnostic config",
-      "toolchainFile": "vcpkg/scripts/buildsystems/vcpkg.cmake",
       "binaryDir": "${sourceDir}/out/${presetName}-build",
-      "installDir": "${sourceDir}/out/install"
+      "installDir": "${sourceDir}/out/install",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
     },
     {
-      "name": "windows-cl-release",
-      "displayName": "Windows x64 Release Cl",
-      "description": "Target Windows with the Visual Studio development environment.",
+      "name": "common_vcpkg",
+      "hidden": true,
       "inherits": "common",
+      "toolchainFile": "vcpkg/scripts/buildsystems/vcpkg.cmake",
+      "condition": {
+        "type": "allOf",
+        "conditions": [
+          {
+            "lhs": "$env{ARCTICDB_USING_CONDA}",
+            "type": "notEquals",
+            "rhs": "1"
+          },
+          {
+            "lhs": "${hostSystemName}",
+            "type": "equals",
+            "rhs": "$env{cmakepreset_expected_host_system}"
+          }
+        ]
+      }
+    },
+    {
+      "name": "common_conda",
+      "hidden": true,
+      "inherits": "common",
+      "cacheVariables": {
+        "ARCTICDB_USING_CONDA": "ON",
+        "ARCTICDB_COMPILER_CACHE": "sccache"
+      },
+      "condition": {
+        "type": "allOf",
+        "conditions": [
+          {
+            "lhs": "$env{ARCTICDB_USING_CONDA}",
+            "type": "equals",
+            "rhs": "1"
+          },
+          {
+            "lhs": "${hostSystemName}",
+            "type": "equals",
+            "rhs": "$env{cmakepreset_expected_host_system}"
+          }
+        ]
+      }
+    },
+
+
+    {
+      "name": "windows",
+      "hidden": true,
       "generator": "Ninja",
+      "environment": { "cmakepreset_expected_host_system": "Windows" },
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "cl",
+        "CMAKE_CXX_COMPILER": "cl",
+        "ARCTICDB_COMPILER_CACHE": "sccache",
+        "ARCTICDB_PDB_GENERATION_MODE": "TU"
+      }
+    },
+    {
+      "name": "windows-cl-debug",
+      "inherits": ["common_vcpkg", "windows"],
+      "description": "Debug features enabled, but linked against release Python",
       "architecture": {
         "value": "x64",
         "strategy": "external"
@@ -24,72 +83,96 @@
         "strategy": "external"
       },
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release",
         "CMAKE_C_COMPILER": "cl",
         "CMAKE_CXX_COMPILER": "cl",
-        "VCPKG_TARGET_TRIPLET": "x64-windows-static"
-      },
-      "condition": {
-        "type": "equals",
-        "lhs": "${hostSystemName}",
-        "rhs": "Windows"
+        "VCPKG_OVERLAY_TRIPLETS": "custom-triplets",
+        "VCPKG_TARGET_TRIPLET": "x64-windows-static-msvc"
       }
     },
     {
-      "name": "windows-cl-debug-logging",
-      "displayName": "Windows x64 Release with Debug Logging",
-      "description": "A release build, with debug logging enabled. Can be run in a non-debug Python interpreter.",
-      "inherits": "windows-cl-release",
+      "name": "windows-cl-conda-debug",
+      "inherits": ["common_conda", "windows"],
       "cacheVariables": {
-        "CMAKE_CXX_FLAGS_RELEASE": "/MT"
-      },
-      "environment": {
-        "DEBUG_BUILD": "TRUE",
-        "ARCTICDB_DEBUG_FIND_PYTHON": "TRUE"
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_CXX_FLAGS": "/MP"
       }
     },
     {
-      "name": "windows-cl-debug",
-      "displayName": "Windows x64 Debug",
-      "description": "A debug build. Extension can only run in a debug Python interpreter build.",
-      "inherits": "windows-cl-release",
+      "name": "windows-vs-2022",
+      "generator": "Visual Studio 17 2022",
+      "toolchainFile": "vcpkg/scripts/buildsystems/vcpkg.cmake",
+      "binaryDir": "${sourceDir}/out/${presetName}-build",
+      "installDir": "${sourceDir}/out/install",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug"
-      },
-      "environment": {
-        "ARCTICDB_DEBUG_FIND_PYTHON": "TRUE"
+        "CMAKE_CXX_FLAGS": "/MP",
+        "VCPKG_OVERLAY_TRIPLETS": "custom-triplets",
+        "VCPKG_TARGET_TRIPLET": "x64-windows-static-msvc",
+        "ARCTICDB_PYTHON_EXPLICIT_LINK": "ON"
       }
+    },
+
+    {
+      "name": "linux",
+      "hidden": true,
+      "generator": "Unix Makefiles",
+      "cacheVariables": {
+        "CMAKE_MAKE_PROGRAM": "make"
+      },
+      "environment": {"cmakepreset_expected_host_system": "Linux"}
     },
     {
       "name": "linux-debug",
-      "displayName": "Linux x64 Debug",
-      "inherits": "common",
-      "generator": "Unix Makefiles",
+      "inherits": ["common_vcpkg", "linux"],
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug",
-        "CMAKE_MAKE_PROGRAM": "make",
-        "CMAKE_C_COMPILER": "gcc",
-        "CMAKE_CXX_COMPILER": "g++"
-      },
-      "condition": {
-        "type": "equals",
-        "lhs": "${hostSystemName}",
-        "rhs": "Linux"
+        "ARCTICDB_THIN_ARCHIVES": "ON"
       }
     },
     {
-      "name": "linux-release",
-      "inherits": "linux-debug",
+      "name": "linux-conda-debug",
+      "inherits":  ["common_conda", "linux"]
+    },
+    {
+      "name": "macos",
+      "hidden": true,
+      "generator": "Unix Makefiles",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release"
+        "CMAKE_MAKE_PROGRAM": "make"
+      },
+      "environment": {"cmakepreset_expected_host_system": "Darwin"}
+    },
+    {
+      "name": "macos-conda-debug",
+      "inherits": ["common_conda", "macos"]
+    },
+    {
+      "name": "macos-debug",
+      "inherits": ["common_vcpkg", "macos"],
+      "cacheVariables": {
+        "CMAKE_OSX_DEPLOYMENT_TARGET": "15.0",
+        "ARCTICDB_COMPILER_CACHE": "sccache",
+        "VCPKG_OVERLAY_TRIPLETS": "custom-triplets",
+        "VCPKG_TARGET_TRIPLET": "arm64-osx-15"
       }
-    }
+    },
+    { "name": "windows-cl-release",       "inherits": "windows-cl-debug",       "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }},
+    { "name": "windows-cl-conda-release", "inherits": "windows-cl-conda-debug", "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" } },
+    { "name": "linux-release",            "inherits": "linux-debug",            "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo" } },
+    { "name": "linux-conda-release",      "inherits": "linux-conda-debug",      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo" } },
+    { "name": "macos-release",            "inherits": "macos-debug",            "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo" } },
+    { "name": "macos-conda-release",      "inherits": "macos-conda-debug",      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo" } }
   ],
   "buildPresets": [
-    {"name": "windows-cl-debug-logging", "configurePreset": "windows-cl-debug-logging", "targets": "arcticdb_ext" },
-    {"name": "windows-cl-debug",   "configurePreset": "windows-cl-debug",   "targets": "arcticdb_ext" },
-    {"name": "windows-cl-release", "configurePreset": "windows-cl-release", "targets": "arcticdb_ext" },
-    {"name": "linux-debug",        "configurePreset": "linux-debug",        "targets": "arcticdb_ext" },
-    {"name": "linux-release",      "configurePreset": "linux-release",      "targets": "arcticdb_ext" }
+    {"name": "windows-cl-debug",          "configurePreset": "windows-cl-debug",          "targets": "arcticdb_ext" },
+    {"name": "windows-cl-release",        "configurePreset": "windows-cl-release",        "targets": "arcticdb_ext" },
+    {"name": "windows-cl-conda-debug",    "configurePreset": "windows-cl-conda-debug",    "targets": "arcticdb_ext" },
+    {"name": "windows-cl-conda-release",  "configurePreset": "windows-cl-conda-release",  "targets": "arcticdb_ext" },
+    {"name": "linux-debug",               "configurePreset": "linux-debug",               "targets": "arcticdb_ext" },
+    {"name": "linux-release",             "configurePreset": "linux-release",             "targets": "arcticdb_ext" },
+    {"name": "linux-conda-debug",         "configurePreset": "linux-conda-debug",         "targets": "arcticdb_ext" },
+    {"name": "linux-conda-release",       "configurePreset": "linux-conda-release",       "targets": "arcticdb_ext" },
+    {"name": "macos-debug",               "configurePreset": "macos-debug",               "targets": "arcticdb_ext" },
+    {"name": "macos-release",             "configurePreset": "macos-release",             "targets": "arcticdb_ext" },
+    {"name": "macos-conda-debug",         "configurePreset": "macos-conda-debug",         "targets": "arcticdb_ext" },
+    {"name": "macos-conda-release",       "configurePreset": "macos-conda-release",       "targets": "arcticdb_ext" }
   ]
 }

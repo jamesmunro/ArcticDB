@@ -1,10 +1,11 @@
 """
-Copyright 2023 Man Group Operations Limited
+Copyright 2026 Man Group Operations Limited
 
 Use of this software is governed by the Business Source License 1.1 included in the file licenses/BSL.txt.
 
 As of the Change Date specified in that file, in accordance with the Business Source License, use of this software will be governed by the Apache License, version 2.0.
 """
+
 import json
 import os
 import os.path as osp
@@ -18,16 +19,17 @@ except ImportError:
     from yaml import Loader
 
 from arcticc.pb2.logger_pb2 import LoggersConfig, LoggerConfig
-from arcticc.pb2.config_pb2 import RuntimeConfig
 from arcticc.pb2.storage_pb2 import EnvironmentConfigsMap, EnvironmentConfig, LibraryConfig, LibraryDescriptor
 from google.protobuf.json_format import MessageToJson, Parse as JsonToMessage
 from google.protobuf.message import Message
-from typing import AnyStr, Optional
+from typing import AnyStr, Optional, Dict
 
 from arcticdb.exceptions import ArcticNativeException
 from arcticdb.log import logger_by_name, configure
+from arcticdb_ext import set_config_int, get_config_int, set_config_string, get_config_string
 
 _HOME = osp.expanduser("~/.arctic/native")
+
 
 EnvName = AnyStr
 LibName = AnyStr
@@ -160,71 +162,94 @@ def save_loggers_config(config=None, path=Defaults.LOG_CONF_FILE_PATH):
     _save_config(config, path, LoggersConfig)
 
 
-def load_runtime_config(path=Defaults.RUNTIME_CONF_FILE_PATH):
-    # type: (Optional[FilePath])->RuntimeConfig
-    return _load_config(path, RuntimeConfig)
-
-
-def save_runtime_config(config=None, path=Defaults.RUNTIME_CONF_FILE_PATH):
-    # type: (Optional[RuntimeConfig], Optional[FilePath])->None
-    config = config if config is not None else default_runtime_config()
-    _save_config(config, path, RuntimeConfig)
-
-
-def set_log_level(default_level=Defaults.DEFAULT_LOG_LEVEL, specific_log_levels=None):
+def make_loggers_config(
+    default_level: str = Defaults.DEFAULT_LOG_LEVEL,
+    specific_log_levels: Optional[Dict[str, str]] = None,
+    console_output: bool = True,
+    file_output_path: Optional[str] = None,
+):
     """
-    The possible lognames are:
-    codec, inmem, root, storage, version, memory, timings
+    Generate a ``LoggersConfig`` object with sink set to stderr and the given log levels.
 
-    :param default_level: Default loglevel for all the lognames.
-    :param specific_log_levels: can be used to override the default loglevel for a specific logname.
-    eg. set_log_level("INFO", {'version': "DEBUG", 'storage': "DEBUG"})
-    :return:
+    Parameters
+    ----------
+    default_level: str
+        Default log level for all the loggers unless overriden with specific_log_levels.
+        Valid values are "DEBUG" (most verbose), "INFO", "WARN", "ERROR", "CRITICAL", "OFF" (no logging).
+    specific_log_levels: Optional[Dict[str, str]]
+        Optional overrides for specific logger(s).
+        The possible logger names can be found in `arcticdb.log.logger_by_name.keys()` (subject to change).
+    console_output: bool
+        Boolean indicating whether to output logs to the terminal.
+    file_output_path: str
+        If None, logs will not be written to a file. Otherwise, this value should be set to the path of a file to which
+        logging output will be written.
+
+    Examples
+    --------
+    >>> make_loggers_config("INFO", {'version': "DEBUG", 'storage': "DEBUG"})
     """
     log_cfgs = LoggersConfig()
     specific_log_levels = {} if not specific_log_levels else specific_log_levels
 
-    sink = log_cfgs.sink_by_id["file"]
-    sink.daily_file.path = osp.join(Defaults.LOG_DIR, "arcticc.daily.log")
-    sink = log_cfgs.sink_by_id["console"]
-    sink.console.std_err = True
+    if not console_output and not file_output_path:
+        raise ValueError(
+            "Logging configured with both console logging and file logging disabled. One of console logging "
+            "or file logging must be enabled."
+        )
 
-    for logger_name in logger_by_name.keys():
-        level_to_set = specific_log_levels.get(logger_name, default_level)
+    if console_output:
+        sink = log_cfgs.sink_by_id["console"]
+        sink.console.std_err = True
+
+    if file_output_path:
+        sink = log_cfgs.sink_by_id["file"]
+        sink.file.path = file_output_path
+
+    for logger_name in logger_by_name:
+        # The s3 stream carries AWS SDK output, which is very noisy. It ignores the global default level
+        # (so ARCTICDB_all_loglevel does not enable it) and stays quiet unless explicitly enabled.
+        if logger_name == "s3":
+            level_to_set = specific_log_levels.get("s3", "CRITICAL")
+        else:
+            level_to_set = specific_log_levels.get(logger_name, default_level)
         logger = log_cfgs.logger_by_id[logger_name]
-        logger.sink_ids.append("file")
-        logger.sink_ids.append("console")
-        logger.sink_ids.append("console")
+        if console_output:
+            logger.sink_ids.append("console")
+        if file_output_path:
+            logger.sink_ids.append("file")
         logger.level = getattr(LoggerConfig, level_to_set)
-        logger.pattern = "%Y%m%d_%H%M%S.%f %t %L %n %P | %v".format(
-            "arcticc.{}".format(logger_name) if logger_name != "root" else "arcticc"
-        )
 
-    return configure(log_cfgs, force=True)
-
-
-def default_loggers_config():
-    # type: ()->LoggersConfig
-    log_cfgs = LoggersConfig()
-
-    sink = log_cfgs.sink_by_id["file"]
-    sink.daily_file.path = osp.join(Defaults.LOG_DIR, "arcticc.daily.log")
-    sink = log_cfgs.sink_by_id["console"]
-    sink.console.std_err = True
-
-    for n in logger_by_name.keys():
-        logger = log_cfgs.logger_by_id[n]
-        logger.sink_ids.append("file")
-        logger.sink_ids.append("console")
-        logger.level = LoggerConfig.INFO
-        logger.pattern = "%Y%m%d_%H%M%S.%f %t %L %n %P | %v".format(
-            "arcticc.{}".format(n) if n != "root" else "arcticc"
-        )
     return log_cfgs
 
 
-def default_runtime_config():
-    # type: ()->RuntimeConfig
-    runtime_cfg = RuntimeConfig()
-    runtime_cfg.int_values["Store.NumThreads"] = 16
-    return runtime_cfg
+def set_log_level(
+    default_level: str = Defaults.DEFAULT_LOG_LEVEL,
+    specific_log_levels: Optional[Dict[str, str]] = None,
+    console_output: bool = True,
+    file_output_path: Optional[str] = None,
+):
+    """
+    Set log levels, overwriting any existing config.
+
+    Parameters
+    ----------
+    default_level: str
+        Default log level for all the loggers unless overriden with specific_log_levels.
+        Valid values are "DEBUG" (most verbose), "INFO", "WARN", "ERROR", "CRITICAL", "OFF" (no logging).
+    specific_log_levels: Optional[Dict[str, str]]
+        Optional overrides for specific logger(s).
+        The possible logger names can be found in `arcticdb.log.logger_by_name.keys()` (subject to change).
+    console_output: bool
+        Boolean indicating whether to output logs to the terminal.
+    file_output_path: str
+        If None, logs will not be written to a file. Otherwise, this value should be set to the path of a file to which
+        logging output will be written.
+    """
+    return configure(
+        make_loggers_config(default_level, specific_log_levels, console_output, file_output_path), force=True
+    )
+
+
+def default_loggers_config():
+    return make_loggers_config("INFO")

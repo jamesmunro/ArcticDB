@@ -1,32 +1,31 @@
 """
-Copyright 2023 Man Group Operations Limited
+Copyright 2026 Man Group Operations Limited
 
 Use of this software is governed by the Business Source License 1.1 included in the file licenses/BSL.txt.
 
 As of the Change Date specified in that file, in accordance with the Business Source License, use of this software will be governed by the Apache License, version 2.0.
 """
+
 import collections
 from datetime import datetime
 
 import numpy as np
-import six
 from numpy import datetime64
 from pandas import Timestamp
-from six import PY3
 from typing import NamedTuple, List, AnyStr
 
-if PY3:
 
-    def _stringify(v):
-        return str(v, "utf-8")
-
-
-else:
-
-    def _stringify(v):
-        return str(v)
+def _stringify(v):
+    return str(v, "utf-8")
 
 
+# NOTE: When using Pandas < 2.0, `datetime64` _always_ has the nanosecond resolution,
+# i.e. Pandas < 2.0 _always_ provides `datetime64[ns]` and ignores any other resolution.
+# Yet, this has changed in Pandas 2.0 and other resolution can be used,
+# i.e. Pandas 2.0 will also provides `datetime64[us]`, `datetime64[ms]` and `datetime64[s]`.
+# See: https://pandas.pydata.org/docs/dev/whatsnew/v2.0.0.html#construction-with-datetime64-or-timedelta64-dtype-with-unsupported-resolution  # noqa: E501
+# TODO: for the support of Pandas>=2.0, convert any `datetime` to `datetime64[ns]` before-hand and do not
+# rely uniquely on the resolution-less 'M' specifier if it this doable.
 _NS_DTYPE = np.dtype("datetime64[ns]")
 
 
@@ -47,11 +46,11 @@ class TimeFrame(
             )
         if not all(times.shape[0] == cv.shape[0] for cv in columns_values):
             s = np.array([cv.shape[0] for cv in columns_values])
-            raise ValueError(
-                "Inconsistent size of column values. times.shape[0]={} must match cv.shape[0] for all column values. actual={}".format(
-                    times.shape[0], s
-                )
-            )
+            error_message = (
+                "Inconsistent size of column values. times.shape[0]={} must match cv.shape[0] for all column values."
+                " actual={}"
+            ).format(times.shape[0], s)
+            raise ValueError(error_message)
         return tuple.__new__(cls, (times, columns_names, columns_values))
 
     class _IlocProxy(object):
@@ -69,7 +68,8 @@ class TimeFrame(
         if isinstance(item, tuple):
             if len(item) != 2:
                 raise ValueError(
-                    "Only support 2 dimensional indexing where dimension 0 is the row indexing and dimension 1 is column one"
+                    "Only support 2 dimensional indexing where dimension 0 is the row indexing and dimension 1 is"
+                    " column one"
                 )
             col_filter = item[1]
             item = item[0]
@@ -77,7 +77,7 @@ class TimeFrame(
                 dst = TimeFrame(self.times, self.columns_names[col_filter], self.columns_values[col_filter])
             elif isinstance(col_filter, int):
                 dst = TimeFrame(self.times, [self.columns_names[col_filter]], [self.columns_values[col_filter]])
-            elif isinstance(col_filter, six.string_types):
+            elif isinstance(col_filter, str):
                 idx = self.columns_names.index(col_filter)
                 if idx == -1:
                     raise KeyError("Cannot find column {} in {}".format(col_filter, self.columns_names))
@@ -107,7 +107,7 @@ class TimeFrame(
 
         def _resolve_slice(self, item):
             def _normalize(v):
-                if isinstance(v, six.string_types) or isinstance(v, datetime):
+                if isinstance(v, str) or isinstance(v, datetime):
                     return datetime64(Timestamp(v).value, "ns")
                 return datetime64(item, "ns")
 
@@ -121,6 +121,10 @@ class TimeFrame(
     @property
     def tsloc(self):
         return TimeFrame._TsLocProxy(self)
+
+    @property
+    def issorted(self):
+        return np.all(self.times[:-1] <= self.times[1:])
 
     def __eq__(self, other):
         if other is None:
@@ -139,17 +143,20 @@ class TimeFrame(
 
 
 def _column_name_to_strings(name):
-    if isinstance(name, six.string_types):
+    if isinstance(name, str):
         return name
-    elif isinstance(name, six.binary_type):
+    elif isinstance(name, bytes):
         # XXX: should we assume that bytes in Python 3 are UTF-8?
         return name.decode("utf8")
     elif isinstance(name, tuple):
         return str(tuple(map(_column_name_to_strings, name)))
     elif isinstance(name, collections.abc.Sequence):
         raise TypeError("Unsupported type for MultiIndex level")
+    elif isinstance(name, int):
+        return str(name)
     elif name is None:
         return None
+
     return _stringify(name)
 
 

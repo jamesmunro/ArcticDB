@@ -1,333 +1,851 @@
-/* Copyright 2023 Man Group Operations Limited
+/* Copyright 2026 Man Group Operations Limited
  *
  * Use of this software is governed by the Business Source License 1.1 included in the file licenses/BSL.txt.
  *
- * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software will be governed by the Apache License, version 2.0.
+ * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software
+ * will be governed by the Apache License, version 2.0.
  */
 
 #include <arcticdb/util/variant.hpp>
 
 #include <arcticdb/codec/encoding_sizes.hpp>
 #include <arcticdb/codec/codec.hpp>
-#include <arcticdb/pipeline/index_segment_reader.hpp>
+#include <arcticdb/column_store/column_algorithms.hpp>
+#include <arcticdb/column_store/string_pool.hpp>
 #include <arcticdb/pipeline/read_frame.hpp>
 #include <arcticdb/pipeline/pipeline_context.hpp>
 #include <arcticdb/pipeline/frame_utils.hpp>
 #include <arcticdb/pipeline/frame_slice_map.hpp>
 #include <arcticdb/async/task_scheduler.hpp>
-#include <arcticdb/util/encoding_conversion.hpp>
+#include <arcticdb/util/type_handler.hpp>
 #include <arcticdb/entity/type_utils.hpp>
 #include <arcticdb/codec/slice_data_sink.hpp>
-#include <arcticdb/storage/store.hpp>
 #include <arcticdb/stream/index.hpp>
 #include <arcticdb/pipeline/column_mapping.hpp>
-#include <arcticdb/util/third_party/emilib_map.hpp>
+#include <arcticdb/util/decode_path_data.hpp>
+#include <arcticdb/util/magic_num.hpp>
+#include <arcticdb/codec/segment_identifier.hpp>
+#include <arcticdb/pipeline/string_reducers.hpp>
+#include <arcticdb/pipeline/read_query.hpp>
 
-#include <google/protobuf/util/message_differencer.h>
-#include <folly/SpinLock.h>
-#include <folly/gen/Base.h>
+#include <ankerl/unordered_dense.h>
 
 namespace arcticdb::pipelines {
 
 /*
    _  _  _
   |i||_||_|    We mark the first slice of each row of the grid as requiring a fetch_index
-  |i||_||_|    This helps us calculating the row_count during allocation. Note that all slices
+  |i||_||_|    This helps us calculate the row_count during allocation. Note that all slices
   |i||_||_|    contain the relevant index, but we only want to count it once per grid row.
 
  */
-void mark_index_slices(
-    const std::shared_ptr<PipelineContext>& context,
-    bool dynamic_schema,
-    bool column_groups) {
-    context->fetch_index_ = check_and_mark_slices(
-        context->slice_and_keys_,
-        dynamic_schema,
-        true,
-        context->incompletes_after_,
-        column_groups).value();
+void mark_index_slices(const std::shared_ptr<PipelineContext>& context) {
+    context->fetch_index_ = check_and_mark_slices(context->slice_and_keys_, true, context->incompletes_after_).value();
 }
 
-StreamDescriptor get_filtered_descriptor(const StreamDescriptor& desc, const std::shared_ptr<std::vector<FieldDescriptor::Proto>>& filter_columns) {
+using BlockConfigPerColumn = SegmentInMemory::BlockConfigPerColumn;
+
+static std::pair<StreamDescriptor, BlockConfigPerColumn> get_filtered_descriptor_and_block_config(
+        StreamDescriptor&& descriptor, const ReadOptions& read_options,
+        const std::shared_ptr<FieldCollection>& filter_columns
+) {
     // We assume here that filter_columns_ will always contain the index.
+
+    auto desc = std::move(descriptor);
     auto index = stream::index_type_from_descriptor(desc);
-    return util::variant_match(index, [&desc, &filter_columns] (const auto& idx) {
-        if(filter_columns) {
-            return StreamDescriptor{index_descriptor(desc.id(), idx, *filter_columns)};
-        }
-        else {
-            return StreamDescriptor{index_descriptor(desc.id(), idx, desc.fields())};
-        }
-    });
+    return util::variant_match(
+            index,
+            [&desc, &filter_columns, &read_options](const auto& idx
+            ) -> std::pair<StreamDescriptor, BlockConfigPerColumn> {
+                const std::shared_ptr<FieldCollection>& fields = filter_columns ? filter_columns : desc.fields_ptr();
+                BlockConfigPerColumn block_config_per_column;
+                block_config_per_column.reserve(fields->size());
+                auto handlers = TypeHandlerRegistry::instance();
+
+                for (auto& field : *fields) {
+                    if (auto handler = handlers->get_handler(
+                                read_options.output_format_for_column_type(field.type()), field.type()
+                        )) {
+                        auto [output_type, block_config] =
+                                handler->output_type_and_block_config(field.type(), field.name(), read_options);
+                        block_config_per_column.emplace_back(block_config);
+                        if (output_type != field.type())
+                            field.mutable_type() = output_type;
+                    } else {
+                        block_config_per_column.emplace_back(detachable_block_config::Regular{0});
+                    }
+                }
+
+                return {StreamDescriptor{index_descriptor_from_range(desc.id(), idx, *fields)}, block_config_per_column
+                };
+            }
+    );
 }
 
-StreamDescriptor get_filtered_descriptor(const std::shared_ptr<PipelineContext>& context) {
-    return get_filtered_descriptor(context->descriptor(), context->filter_columns_);
+static std::pair<StreamDescriptor, BlockConfigPerColumn> get_filtered_descriptor_and_block_config(
+        const std::shared_ptr<PipelineContext>& context, const ReadOptions& read_options
+) {
+    return get_filtered_descriptor_and_block_config(
+            context->output_descriptor().clone(), read_options, context->filter_columns_
+    );
 }
 
-SegmentInMemory allocate_frame(const std::shared_ptr<PipelineContext>& context) {
-    ARCTICDB_SAMPLE_DEFAULT(AllocFrame)
-    auto [offset, row_count] = offset_and_row_count(context);
-    ARCTICDB_DEBUG(log::version(), "Allocated frame with offset {} and row count {}", offset, row_count);
-    SegmentInMemory output{get_filtered_descriptor(context),  row_count, true};
+static void handle_modified_descriptor(const std::shared_ptr<PipelineContext>& context, SegmentInMemory& output) {
+    if (context->are_string_fields_coerced()) {
+        for (const auto& field : context->on_disk_descriptor().fields()) {
+            auto col_index = output.column_index(field.name());
+            if (!col_index)
+                continue;
+
+            auto& column = output.column(*col_index);
+            if (field.type().data_type() != column.type().data_type())
+                column.set_orig_type(field.type());
+        }
+    }
+}
+
+static void finalize_segment_setup(
+        SegmentInMemory& output, size_t offset, size_t row_count, const std::shared_ptr<PipelineContext>& context
+) {
     output.set_offset(static_cast<position_t>(offset));
     output.set_row_data(static_cast<ssize_t>(row_count - 1));
     output.init_column_map();
+    handle_modified_descriptor(context, output);
+}
 
-    if(context->orig_desc_) {
-        for(const auto& field : context->orig_desc_.value().fields()) {
-            auto col_index = output.column_index(field.name());
-            if(!col_index)
-                continue;
-
-            auto& column = output.column(static_cast<position_t>(col_index.value()));
-            if(data_type_from_proto(field.type_desc()) != column.type().data_type())
-                column.set_orig_type(type_desc_from_proto(field.type_desc()));
+SegmentInMemory allocate_frame(const std::shared_ptr<PipelineContext>& context, const ReadOptions& read_options) {
+    ARCTICDB_SAMPLE_DEFAULT(AllocateFrame)
+    auto [offset, row_count] = offset_and_row_count(context);
+    auto block_row_counts = output_block_row_counts(context);
+    auto [desc, block_config_per_column] = get_filtered_descriptor_and_block_config(context, read_options);
+    SegmentInMemory output{
+            std::move(desc), 0, AllocationType::DETACHABLE, Sparsity::NOT_PERMITTED, block_config_per_column
+    };
+    for (auto& column : output.columns()) {
+        const auto data_size = data_type_size(column->type());
+        if (read_options.output_format_for_column_type(column->type()) == OutputFormat::ARROW) {
+            for (auto block_row_count : block_row_counts) {
+                if (block_row_count > 0) {
+                    // We can end up with empty segments from the processing pipeline, e.g. when:
+                    // - Filtering a data key to the empty set (e.g. date_range = (3, 3) in a data key with no index=3)
+                    // - Resampling with a date range with a bucket slice containing no indices
+                    // 0 sized memory blocks would break the offset assumptions in chunked buffers, and it is fine to
+                    // have number of memory blocks not equal number of segments because follow-up methods like
+                    // `copy_frame_data_to_buffer` rely on offsets rather than block indices.
+                    const auto bytes = block_row_count * data_size;
+                    column->allocate_and_advance_by(bytes);
+                }
+            }
+        } else if (row_count > 0) {
+            column->allocate_and_advance_by(row_count * data_size);
         }
     }
+    finalize_segment_setup(output, offset, row_count, context);
+    return output;
+}
+
+size_t get_index_field_count(const SegmentInMemory& frame) { return frame.descriptor().index().field_count(); }
+
+const static uint8_t* skip_heading_fields(const SegmentHeader& hdr, const uint8_t*& data) {
+    const auto has_magic_numbers = hdr.encoding_version() == EncodingVersion::V2;
+    const auto start [[maybe_unused]] = data;
+    if (has_magic_numbers)
+        util::check_magic<MetadataMagic>(data);
+
+    if (hdr.has_metadata_field()) {
+        auto metadata_size = encoding_sizes::ndarray_field_compressed_size(hdr.metadata_field().ndarray());
+        ARCTICDB_DEBUG(log::version(), "Skipping {} bytes of metadata", metadata_size);
+        data += metadata_size;
+    }
+
+    if (has_magic_numbers) {
+        util::check_magic<SegmentDescriptorMagic>(data);
+        data += sizeof(SegmentDescriptor);
+        skip_identifier(data);
+        util::check_magic<DescriptorFieldsMagic>(data);
+    }
+
+    if (hdr.has_descriptor_field()) {
+        auto descriptor_field_size = encoding_sizes::ndarray_field_compressed_size(hdr.descriptor_field().ndarray());
+        ARCTICDB_DEBUG(log::version(), "Skipping {} bytes of descriptor", descriptor_field_size);
+        data += descriptor_field_size;
+    }
+
+    if (has_magic_numbers)
+        util::check_magic<IndexMagic>(data);
+
+    if (hdr.has_index_descriptor_field()) {
+        auto index_fields_size = encoding_sizes::ndarray_field_compressed_size(hdr.index_descriptor_field().ndarray());
+        ARCTICDB_DEBUG(log::version(), "Skipping {} bytes of index descriptor", index_fields_size);
+        data += index_fields_size;
+    }
+    ARCTICDB_DEBUG(log::version(), "Skip header fields skipped {} bytes", data - start);
+    return data;
+}
+
+const static uint8_t* skip_to_string_pool(const SegmentHeader& hdr, const uint8_t* data) {
+    const uint8_t* output = data;
+    const auto& body_fields = hdr.body_fields();
+    const auto magic_number_size = hdr.encoding_version() == EncodingVersion::V2 ? sizeof(ColumnMagic) : 0;
+    for (auto i = 0U; i < body_fields.size(); ++i)
+        output += encoding_sizes::field_compressed_size(hdr.body_fields().at(i)) + magic_number_size;
 
     return output;
 }
 
-size_t get_index_field_count(const SegmentInMemory& frame) {
-    return frame.descriptor().index().field_count();
-}
-
-const uint8_t* skip_metadata_field(const arcticdb::proto::encoding::SegmentHeader & hdr, const uint8_t* data) {
-    if (hdr.has_metadata_field()) {
-        // Skip it since it doesn't contain any useful info
-        auto metadata_size = encoding_size::compressed_size(hdr.metadata_field().ndarray());
-        ARCTICDB_DEBUG(log::version(), "Skipping {} bytes of metadata", metadata_size);
-        data += metadata_size;
-    }
-    return data;
-}
-
-void decode_string_pool(const arcticdb::proto::encoding::SegmentHeader & hdr, const uint8_t*& data, const uint8_t *begin ARCTICDB_UNUSED, const uint8_t* end, PipelineContextRow &context) {
+static void decode_string_pool(
+        const SegmentHeader& hdr, const uint8_t*& data, const uint8_t* begin ARCTICDB_UNUSED, const uint8_t* end,
+        PipelineContextRow& context
+) {
     if (hdr.has_string_pool_field()) {
         ARCTICDB_DEBUG(log::codec(), "Decoding string pool at position: {}", data - begin);
         util::check(data != end, "Reached end of input block with string pool fields to decode");
         context.allocate_string_pool();
         std::optional<util::BitMagic> bv;
+
         // Note that this will decode the entire string pool into a ChunkedBuffer with exactly 1 chunk
-        data += decode(SegmentInMemory::string_pool_descriptor().type_desc(),
-                       hdr.string_pool_field(),
-                       data,
-                       context.string_pool(),
-                       bv);
+        if (EncodingVersion(hdr.encoding_version()) == EncodingVersion::V2)
+            util::check_magic<StringPoolMagic>(data);
+
+        util::check(hdr.string_pool_field().has_ndarray(), "Expected string pool field to be ndarray");
+        data += decode_ndarray(
+                string_pool_descriptor().type(),
+                hdr.string_pool_field().ndarray(),
+                data,
+                context.string_pool(),
+                bv,
+                hdr.encoding_version()
+        );
 
         ARCTICDB_TRACE(log::codec(), "Decoded string pool to position {}", data - begin);
     }
 }
 
-void decode_index_field(SegmentInMemory &frame, const arcticdb::proto::encoding::SegmentHeader & hdr, const uint8_t*& data, const uint8_t *begin ARCTICDB_UNUSED, const uint8_t* end ARCTICDB_UNUSED,  PipelineContextRow &context) {
+static void decode_index_field(
+        SegmentInMemory& frame, const EncodedFieldImpl& field, const uint8_t*& data,
+        const uint8_t* begin ARCTICDB_UNUSED, const uint8_t* end ARCTICDB_UNUSED, PipelineContextRow& context,
+        EncodingVersion encoding_version
+) {
     if (get_index_field_count(frame)) {
-        auto &field = hdr.fields(0);
         if (!context.fetch_index()) {
             // not selected, skip decompression
-            data += encoding_size::compressed_size(field.ndarray());
+            auto size = encoding_sizes::ndarray_field_compressed_size(field.ndarray());
+            if (encoding_version == EncodingVersion::V2)
+                size += sizeof(ColumnMagic);
+
+            data += size;
         } else {
-            auto &buffer = frame.column(0).data().buffer(); // TODO assert size
-            auto &frame_field_descriptor = frame.field(0); //TODO better method
-            auto sz = sizeof_datatype(type_desc_from_proto(frame_field_descriptor.type_desc()));
-            auto offset = sz * (context.slice_and_key().slice_.row_range.first - frame.offset());
-            auto tot_size = sz * context.slice_and_key().slice_.row_range.diff();
+            auto& buffer = frame.column(0u).data().buffer();
+            auto& frame_field_descriptor = frame.field(0);
+            auto sz = data_type_size(frame_field_descriptor.type());
+            const auto& slice_and_key = context.slice_and_key();
+            auto offset = sz * (slice_and_key.slice_.row_range.first - frame.offset());
+            auto tot_size = sz * slice_and_key.slice_.row_range.diff();
 
-            SliceDataSink sink(buffer.data() + offset, tot_size);
-            ARCTICDB_DEBUG(log::storage(), "Creating index slice with total size {} ({} - {})", tot_size, sz,
-                                 context.slice_and_key().slice_.row_range.diff());
+            SliceDataSink sink(buffer.bytes_at(offset, tot_size), tot_size);
+            ARCTICDB_DEBUG(
+                    log::storage(),
+                    "Creating index slice with total size {} ({} - {})",
+                    tot_size,
+                    sz,
+                    slice_and_key.slice_.row_range.diff()
+            );
 
-            google::protobuf::util::MessageDifferencer diff;
-            const auto fields_match = diff.Compare(frame_field_descriptor.type_desc(), context.descriptor().fields(0).type_desc());
-            util::check(fields_match, "Cannot coerce index type from {} to {}",
-                        context.descriptor().fields(0).type_desc(), frame_field_descriptor.type_desc());
+            const auto fields_match = frame_field_descriptor.type() == context.descriptor().fields(0).type();
+            util::check(
+                    fields_match,
+                    "Cannot coerce index type from {} to {}",
+                    context.descriptor().fields(0).type(),
+                    frame_field_descriptor.type()
+            );
 
             std::optional<util::BitMagic> bv;
-            data += decode(type_desc_from_proto(frame_field_descriptor.type_desc()), field, data, sink, bv);
+            data += decode_field(frame_field_descriptor.type(), field, data, sink, bv, encoding_version);
             util::check(!bv, "Unexpected sparse vector in index field");
             ARCTICDB_DEBUG(log::codec(), "Decoded index column {} to position {}", 0, data - begin);
         }
     }
 }
 
-void decode_or_expand(
-    const uint8_t*& data,
-    uint8_t* dest,
-    const arcticdb::proto::encoding::EncodedField& encoded_field_info,
-    const TypeDescriptor& type_descriptor,
-    size_t dest_bytes) {
-    std::optional<util::BitMagic> bv;
-    if(encoded_field_info.has_ndarray() && encoded_field_info.ndarray().sparse_map_bytes() > 0) {
-        const auto& ndarray = encoded_field_info.ndarray();
-        const auto bytes = encoding_size::data_uncompressed_size(ndarray);
-        ChunkedBuffer sparse{bytes};
-        SliceDataSink sparse_sink{sparse.data(), bytes};
-        data += decode(type_descriptor, encoded_field_info, data, sparse_sink, bv);
-        type_descriptor.visit_tag([dest, dest_bytes, &bv, &sparse] (const auto tdt) {
-            using TagType = decltype(tdt);
-            using RawType = typename TagType::DataTypeTag::raw_type;
-            util::default_initialize<TagType>(dest, dest_bytes);
-            util::expand_dense_buffer_using_bitmap<RawType>(bv.value(), sparse.data(), dest);
-        });
+static bool source_is_empty(const ColumnMapping& m) { return is_empty_type(m.source_type_desc_.data_type()); }
 
-    } else {
-        SliceDataSink sink(dest, dest_bytes);
-        const auto& ndarray = encoded_field_info.ndarray();
-        if(const auto bytes = encoding_size::data_uncompressed_size(ndarray); bytes < dest_bytes) {
-            type_descriptor.visit_tag([dest, bytes, dest_bytes](const auto tdt) {
-                using TagType =   decltype(tdt);
-                util::default_initialize<TagType>(dest + bytes, dest_bytes - bytes);
-            });
-        }
-        data += decode(type_descriptor, encoded_field_info, data, sink, bv);
+// If the source and destination types are different, then sizeof(destination type) >= sizeof(source type).
+// We have decoded the column of source type directly onto the output buffer above.
+// We therefore need to iterate backwards through the source values, static casting them to the destination
+// type to avoid overwriting values we haven't cast yet.
+template<typename SourceType, typename DestinationType>
+requires(sizeof(SourceType) <= sizeof(DestinationType))
+static void promote_integral_type(const ColumnMapping& m, Column& column) {
+    const auto src_data_type_size = data_type_size(m.source_type_desc_);
+    const auto dest_data_type_size = data_type_size(m.dest_type_desc_);
+
+    auto src_ptr = reinterpret_cast<SourceType*>(column.bytes_at(m.offset_bytes_, src_data_type_size * m.num_rows_));
+    auto dest_ptr =
+            reinterpret_cast<DestinationType*>(column.bytes_at(m.offset_bytes_, dest_data_type_size * m.num_rows_));
+
+    for (auto i = static_cast<ssize_t>(m.num_rows_) - 1; i >= 0; --i) {
+        dest_ptr[i] = static_cast<DestinationType>(src_ptr[i]);
     }
 }
 
-size_t get_field_range_compressed_size(size_t start_idx, size_t num_fields, const arcticdb::proto::encoding::SegmentHeader& hdr) {
-    auto start_rg = hdr.fields().begin();
-    std::advance(start_rg, start_idx);
-    auto end_rg = start_rg;
-    std::advance(end_rg, num_fields);
-    auto total = std::accumulate(start_rg, end_rg, 0u, [] (size_t sz, const auto& fld) {
-        return sz + encoding_size::compressed_size(fld.ndarray());
-    });
+static void handle_type_promotion(const ColumnMapping& m, Column& column) {
+    if (!trivially_compatible_types(m.source_type_desc_, m.dest_type_desc_) && !source_is_empty(m)) {
+        m.dest_type_desc_.visit_tag([&column, &m](auto dest_desc_tag) {
+            using DestinationType = typename decltype(dest_desc_tag)::DataTypeTag::raw_type;
+            m.source_type_desc_.visit_tag([&column, &m](auto src_desc_tag) {
+                using SourceType = typename decltype(src_desc_tag)::DataTypeTag::raw_type;
+                constexpr auto is_arithmetic =
+                        std::is_arithmetic_v<SourceType> && std::is_arithmetic_v<DestinationType>;
+                constexpr auto is_size_non_decreasing = sizeof(SourceType) <= sizeof(DestinationType);
+                if constexpr (is_arithmetic && is_size_non_decreasing) {
+                    promote_integral_type<SourceType, DestinationType>(m, column);
+                } else {
+                    util::raise_rte(
+                            "Can't promote type {} to type {} in field {}",
+                            m.source_type_desc_,
+                            m.dest_type_desc_,
+                            m.frame_field_descriptor_.name()
+                    );
+                }
+            });
+        });
+    }
+}
+
+static void decode_or_expand(
+        const uint8_t*& data, Column& dest_column, const EncodedFieldImpl& encoded_field_info, // type of the column.
+        // encoded_field_info is the type of the data key. and dest_column may need to be promoted if types are
+        // differrent between data keys
+        // timeseries descriptor contains the promoted types of the column in destination
+        const DecodePathData& shared_data,
+        std::any& handler_data
+        /*if we need to allocate python string, python ref counts, we pass it to type handler eg nan,this is for
+           PANDAS*/
+        ,
+        EncodingVersion encoding_version,
+        const ColumnMapping& mapping /*where we should write in dest_column and truncate range info*/,
+        const std::shared_ptr<StringPool>& string_pool, const ReadOptions& read_options
+) {
+    const auto source_type_desc = mapping.source_type_desc_;
+    const auto dest_type_desc = mapping.dest_type_desc_;
+    const auto column_format = read_options.output_format_for_column_type(dest_type_desc);
+    if (auto handler = get_type_handler(column_format, source_type_desc, dest_type_desc)) {
+        handler->handle_type(
+                data,
+                dest_column,
+                encoded_field_info,
+                mapping,
+                shared_data,
+                handler_data,
+                encoding_version,
+                string_pool,
+                read_options
+        );
+    } else {
+        ARCTICDB_TRACE(log::version(), "Decoding standard field to position {}", mapping.offset_bytes_);
+        auto* dest = dest_column.bytes_at(mapping.offset_bytes_, mapping.dest_bytes_);
+        const auto dest_bytes = mapping.dest_bytes_;
+        std::optional<util::BitMagic> bv;
+        util::check(encoded_field_info.has_ndarray(), "Unsupported encoding for field {}", encoded_field_info);
+        const auto uncompressed_bytes = encoding_sizes::data_uncompressed_size(encoded_field_info.ndarray());
+        const auto dense_num_rows = uncompressed_bytes / source_type_desc.get_type_bytes();
+        // In some cases (stage and finalize) no sparse map is encoded if all dense values are at the beginning,
+        // hence `ndarray().sparse_map_bytes() > 0` is not enough. We check whether the uncompressed size matches
+        // the expected number of rows.
+        const bool is_sparse = dense_num_rows < mapping.num_rows_;
+        const bool is_arrow = column_format == OutputFormat::ARROW;
+
+        if (is_sparse) {
+            // We explicitly allocate an intermediate dense_buffer to decode the dense data into.
+            // We then expand it into the dest column, casting to dest type in the same pass.
+            // Avoiding the extra allocation would require expanding in dest in-place via reverse iteration
+            // of the BitMagic vector. However, reverse iteration was benchmarked to be ~5x slower than the
+            // fast forward enumerator, which outweighs any savings from skipping the allocation.
+            ChunkedBuffer dense_buffer = ChunkedBuffer::presized(uncompressed_bytes);
+            SliceDataSink dense_sink{dense_buffer.data(), uncompressed_bytes};
+            data += decode_field(source_type_desc, encoded_field_info, data, dense_sink, bv, encoding_version);
+
+            if (!bv.has_value()) {
+                bv = util::BitMagic();
+                if (dense_num_rows > 0) {
+                    bv->set_range(0, dense_num_rows - 1, true);
+                }
+            }
+
+            dest_type_desc.visit_tag([&](auto dest_tdt) {
+                using DestType = typename decltype(dest_tdt)::DataTypeTag::raw_type;
+                if (!is_arrow) {
+                    // Arrow doesn't care about values at positions marked missing by the validity bitmap.
+                    util::default_initialize<decltype(dest_tdt)>(dest, dest_bytes);
+                }
+                source_type_desc.visit_tag([&](auto src_tdt) {
+                    using SrcType = typename decltype(src_tdt)::DataTypeTag::raw_type;
+                    util::expand_dense_buffer_and_promote_type<SrcType, DestType>(
+                            bv.value(), dense_buffer.data(), dest
+                    );
+                });
+            });
+
+            // For Arrow output, apply truncation to the bitmap and set it as an extra buffer.
+            if (is_arrow) {
+                bv->resize(mapping.num_rows_);
+                const auto positions = get_positions_after_truncation(mapping);
+                truncate_segment_bitset(*bv, positions.segment_rows);
+                create_dense_bitmap_if_any_nulls(positions.extra_buffer_position, *bv, dest_column);
+            }
+        } else {
+            SliceDataSink sink(dest, dest_bytes);
+            data += decode_field(source_type_desc, encoded_field_info, data, sink, bv, encoding_version);
+            handle_type_promotion(mapping, dest_column);
+        }
+
+        if (is_arrow) {
+            handle_truncation(dest_column, mapping.truncate_);
+        }
+    }
+}
+
+namespace {
+template<RowSpace Space = RowSpace::FRAME>
+ColumnTruncation<Space> get_truncate_range_from_rows(
+        const RowRange& slice_range, size_t filter_start, size_t filter_end
+) {
+    util::check(
+            filter_start < slice_range.end() && filter_end > slice_range.start(),
+            "range filter unexpectedly got a slice with no intersection with requested range. "
+            "Slice: {} - {}. Filter: {} - {}",
+            slice_range.start(),
+            slice_range.end(),
+            filter_start,
+            filter_end
+    );
+
+    std::optional<size_t> truncate_start;
+    std::optional<size_t> truncate_end;
+    if (filter_start > slice_range.start())
+        truncate_start = filter_start;
+
+    if (filter_end < slice_range.end())
+        truncate_end = filter_end;
+
+    return {truncate_start, truncate_end};
+}
+
+SegmentTruncation get_segment_truncation_from_segment_index(
+        const Column& segment_index, const TimestampRange& timestamp_range
+) {
+    const auto start_row = lower_bound_idx<timestamp>(segment_index, timestamp_range.first);
+    const auto end_row = upper_bound_idx<timestamp>(segment_index, timestamp_range.second);
+    return get_truncate_range_from_rows<RowSpace::SEGMENT>(
+            RowRange{0, static_cast<size_t>(segment_index.row_count())}, start_row, end_row
+    );
+}
+
+// Searches the slice's rows of the frame's index column. The search stops at the slice's last row, which it then
+// checks on its own, as an iterator at slice_range.end() would load the next segment's block while that segment's
+// decode task may replace it. Locating the slice's block still reads block offsets that truncating tasks update
+// unsynchronised, as decode's bytes_at does.
+FrameTruncation get_frame_truncation_from_frame_index(
+        const Column& frame_index, const RowRange& slice_range, const TimestampRange& timestamp_range
+) {
+    const auto last_row = slice_range.end() - 1;
+    auto start_row = lower_bound_idx<timestamp>(frame_index, timestamp_range.first, slice_range.start(), last_row);
+    auto end_row = upper_bound_idx<timestamp>(frame_index, timestamp_range.second, slice_range.start(), last_row);
+    // Extend the searches over [start, last_row) to the whole slice
+    const auto last_ts = *frame_index.scalar_at<timestamp>(static_cast<position_t>(last_row));
+    if (start_row == last_row && last_ts < timestamp_range.first) {
+        ++start_row;
+    }
+    if (end_row == last_row && last_ts <= timestamp_range.second) {
+        ++end_row;
+    }
+    return get_truncate_range_from_rows(slice_range, start_row, end_row);
+}
+
+FrameTruncation get_truncate_range(
+        const SegmentInMemory& frame, const PipelineContextRow& context, const ReadQuery& read_query,
+        EncodingVersion encoding_version, const EncodedFieldImpl& index_field, const uint8_t* index_field_offset
+) {
+    FrameTruncation truncate_rows;
+    const auto& row_range = context.slice_and_key().slice().row_range;
+    const auto& first_row_offset = frame.offset();
+    auto adjusted_row_range = RowRange(row_range.first - first_row_offset, row_range.second - first_row_offset);
+    if (read_query.index_range.has_value()) {
+        const auto& index_filter = *read_query.index_range;
+        // Time filter is inclusive of both end points
+        const auto& time_filter = static_cast<const TimestampRange&>(index_filter);
+        // We have historically had some bugs where the start and end index values in the atom key do not
+        // exactly reflect the first and last timestamps in the index of the corresponding data keys, so use
+        // the index column as a definitive source of truth
+        auto [index_column, first_ts, last_ts] = [&]() {
+            std::shared_ptr<Column> _index_column;
+            timestamp _first_ts;
+            timestamp _last_ts;
+            if (context.fetch_index()) {
+                _index_column = frame.column_ptr(0u);
+                _first_ts = *_index_column->scalar_at<timestamp>(adjusted_row_range.first);
+                _last_ts = *_index_column->scalar_at<timestamp>(adjusted_row_range.second - 1);
+            } else {
+                const auto& index_type = frame.descriptor().fields(0UL).type();
+                _index_column = std::make_shared<Column>(index_type);
+                std::optional<util::BitMagic> bv;
+                (void)decode_field(index_type, index_field, index_field_offset, *_index_column, bv, encoding_version);
+                _index_column->set_row_data(_index_column->row_count() - 1);
+                _first_ts = *_index_column->scalar_at<timestamp>(0);
+                _last_ts = *_index_column->scalar_at<timestamp>(_index_column->row_count() - 1);
+            }
+            return std::make_tuple(_index_column, _first_ts, _last_ts);
+        }();
+        // The index searches below are O(logn). This check serves to avoid the expensive O(logn)
+        // check for blocks in the middle of the range
+        // Note that this is slightly stricter than entity::contains, as if a time filter boundary exactly
+        // matches the segment index boundary, we would keep the whole segment and no log-complexity search
+        // is required
+        if ((time_filter.first > first_ts && time_filter.first <= last_ts) ||
+            (time_filter.second >= first_ts && time_filter.second < last_ts)) {
+            if (context.fetch_index()) {
+                truncate_rows = get_frame_truncation_from_frame_index(*index_column, adjusted_row_range, time_filter);
+            } else {
+                const auto segment_truncate = get_segment_truncation_from_segment_index(*index_column, time_filter);
+                auto to_frame_row = [&](std::optional<size_t> row) -> std::optional<size_t> {
+                    return row ? std::optional{*row + adjusted_row_range.first} : std::nullopt;
+                };
+                truncate_rows =
+                        FrameTruncation{to_frame_row(segment_truncate.start_), to_frame_row(segment_truncate.end_)};
+            }
+        }
+        // Because of an old bug where end_index values in the index key could be larger than the last_ts+1,
+        // we need to handle the case where we need to drop the entire first block.
+        if (time_filter.first > last_ts) {
+            truncate_rows.start_ = adjusted_row_range.second;
+        }
+    } else if (std::holds_alternative<RowRange>(read_query.row_range)) {
+        const auto& row_filter = std::get<RowRange>(read_query.row_range);
+        // The row_filter is with respect to global offset. Column truncation works on column row indices.
+        auto row_filter_start = row_filter.first - first_row_offset;
+        auto row_filter_end = row_filter.second - first_row_offset;
+        truncate_rows = get_truncate_range_from_rows(adjusted_row_range, row_filter_start, row_filter_end);
+    }
+    return truncate_rows;
+}
+} // namespace
+
+static size_t get_field_range_compressed_size(
+        size_t start_idx, size_t num_fields, const SegmentHeader& hdr, const EncodedFieldCollection& fields
+) {
+    size_t total = 0ULL;
+    const size_t magic_num_size =
+            EncodingVersion(hdr.encoding_version()) == EncodingVersion::V2 ? sizeof(ColumnMagic) : 0u;
+    ARCTICDB_DEBUG(log::version(), "Skipping between {} and {}", start_idx, start_idx + num_fields);
+    for (auto i = start_idx; i < start_idx + num_fields; ++i) {
+        const auto& field = fields.at(i);
+        ARCTICDB_DEBUG(
+                log::version(),
+                "Adding {}",
+                encoding_sizes::ndarray_field_compressed_size(field.ndarray()) + magic_num_size
+        );
+        total += encoding_sizes::ndarray_field_compressed_size(field.ndarray()) + magic_num_size;
+    }
     ARCTICDB_DEBUG(log::version(), "Fields {} to {} contain {} bytes", start_idx, start_idx + num_fields, total);
     return total;
 }
 
-void advance_skipped_cols(const uint8_t*& data, ssize_t prev_col_offset, size_t source_col, size_t first_col_offset, size_t index_fieldcount, const arcticdb::proto::encoding::SegmentHeader& hdr) {
-    const auto next_col = prev_col_offset + 1;
-    auto skipped_cols = source_col - next_col;
-    if(skipped_cols) {
-        const auto bytes_to_skip = get_field_range_compressed_size((next_col - first_col_offset) + index_fieldcount, skipped_cols, hdr);
+static void advance_field_size(const EncodedFieldImpl& field, const uint8_t*& data, bool has_magic_numbers) {
+    const size_t magic_num_size = has_magic_numbers ? sizeof(ColumnMagic) : 0ULL;
+    data += encoding_sizes::ndarray_field_compressed_size(field.ndarray()) + magic_num_size;
+}
+
+static void advance_skipped_cols(
+        const uint8_t*& data, const StaticColumnMappingIterator& it, const EncodedFieldCollection& fields,
+        const SegmentHeader& hdr
+) {
+    const auto next_col = it.prev_col_offset() + 1;
+    auto skipped_cols = it.source_col() - next_col;
+    if (skipped_cols) {
+        const auto bytes_to_skip = get_field_range_compressed_size(
+                (next_col - it.first_slice_col_offset()) + it.index_fieldcount(), skipped_cols, hdr, fields
+        );
         data += bytes_to_skip;
     }
 }
 
-void decode_into_frame_static(
-    SegmentInMemory &frame,
-    PipelineContextRow &context,
-    Segment &&s) {
-    auto seg = std::move(s);
-    ARCTICDB_SAMPLE_DEFAULT(DecodeIntoFrame)
-    const uint8_t *data = seg.buffer().data();
-    const uint8_t *begin = data;
-    const uint8_t *end = begin + seg.buffer().bytes();
-    auto &hdr = seg.header();
-    auto index_fieldcount = get_index_field_count(frame);
-    data = skip_metadata_field(hdr, data);
-    context.set_descriptor(std::move(*hdr.mutable_stream_descriptor()));
-    ARCTICDB_DEBUG(log::version(), "Num fields: {}", seg.header().fields_size());
-
-    if (data != end) {
-        decode_index_field(frame, hdr, data, begin, end, context);
-
-        StaticColumnMappingIterator it(context, index_fieldcount);
-        if(it.invalid())
-            return;
-
-        while (it.has_next()) {
-            advance_skipped_cols(data, static_cast<ssize_t>(it.prev_col_offset()), it.source_col(), it.first_slice_col_offset(), index_fieldcount, hdr);
-
-            util::check(it.source_field_pos() < size_t(hdr.fields_size()), "Field index out of range: {} !< {}", it.source_field_pos(), hdr.fields_size());
-            auto &encoded_field_info = hdr.fields(static_cast<int>(it.source_field_pos()));
-            auto field_name = context.descriptor().fields(it.source_field_pos()).name();
-            auto& buffer = frame.column(static_cast<ssize_t>(it.dest_col())).data().buffer();
-            ColumnMapping m{frame, it.dest_col(), it.source_field_pos(), context};
-            util::check(trivially_compatible_types(m.source_type_desc_, m.dest_type_desc_), "Column type conversion from {} to {} not implemented in column {}:{} -> {}:{}",
-                        m.source_type_desc_,
-                        m.dest_type_desc_,
-                        it.source_col(),
-                        field_name,
-                        it.dest_col(),
-                        m.frame_field_descriptor_.name());
-
-            util::check(data != end, "Reached end of input block with {} fields to decode", it.remaining_fields());
-            decode_or_expand(data, buffer.data() + m.offset_bytes_, encoded_field_info, m.source_type_desc_,  m.dest_bytes_);
-            ARCTICDB_TRACE(log::codec(), "Decoded column {} to position {}", field_name, data - begin);
-
-            it.advance();
-
-            if(it.at_end_of_selected()) {
-                advance_skipped_cols(data, static_cast<ssize_t>(it.prev_col_offset()), it.last_slice_col_offset(), it.first_slice_col_offset(), it.index_fieldcount(), hdr);
-                break;
-            }
-        }
-
-        decode_string_pool(hdr, data, begin, end, context);
+static void advance_to_end(
+        const uint8_t*& data, const StaticColumnMappingIterator& it, const EncodedFieldCollection& fields,
+        const SegmentHeader& hdr
+) {
+    const auto next_col = it.prev_col_offset() + 1;
+    auto skipped_cols = it.last_slice_col_offset() - next_col;
+    if (skipped_cols) {
+        const auto bytes_to_skip = get_field_range_compressed_size(
+                (next_col - it.first_slice_col_offset()) + it.index_fieldcount(), skipped_cols, hdr, fields
+        );
+        data += bytes_to_skip;
     }
 }
 
-void decode_into_frame_dynamic(
-        SegmentInMemory &frame,
-        PipelineContextRow &context,
-        Segment &&s) {
+template<typename IteratorType>
+static bool remaining_fields_empty(IteratorType it, const PipelineContextRow& context) {
+    while (it.has_next()) {
+        const StreamDescriptor& stream_desc = context.descriptor();
+        const Field& field = stream_desc.fields(it.source_field_pos());
+        if (!is_empty_type(field.type().data_type())) {
+            return false;
+        }
+        it.advance();
+    }
+    return true;
+}
+
+static void check_type_compatibility(
+        const ColumnMapping& m, std::string_view field_name, size_t source_col, size_t dest_col
+) {
+
+    const bool types_trivially_compatible = trivially_compatible_types(m.source_type_desc_, m.dest_type_desc_);
+    const bool any_type_is_empty =
+            is_empty_type(m.source_type_desc_.data_type()) || is_empty_type(m.dest_type_desc_.data_type());
+    util::check(
+            types_trivially_compatible || any_type_is_empty,
+            "Column type conversion from {} to {} not implemented in column {}:{} -> {}:{}",
+            m.source_type_desc_,
+            m.dest_type_desc_,
+            source_col,
+            field_name,
+            dest_col,
+            m.frame_field_descriptor_.name()
+    );
+}
+
+static void check_data_left_for_subsequent_fields(
+        const uint8_t* data, const uint8_t* end, const StaticColumnMappingIterator& it,
+        const PipelineContextRow& context
+) {
+    const bool have_more_compressed_data = data != end;
+    util::check(
+            have_more_compressed_data || remaining_fields_empty(it, context),
+            "Reached end of input block with {} fields to decode",
+            it.remaining_fields()
+    );
+}
+
+void decode_into_frame_static( // with or without filters, row range or date range
+        SegmentInMemory& frame, PipelineContextRow& context, const storage::KeySegmentPair& key_seg,
+        const DecodePathData& shared_data, std::any& handler_data, const ReadQuery& read_query,
+        const ReadOptions& read_options
+) {
     ARCTICDB_SAMPLE_DEFAULT(DecodeIntoFrame)
-    auto seg = std::move(s);
-    const uint8_t *data = seg.buffer().data();
-    const uint8_t *begin = data;
-    const uint8_t *end = begin + seg.buffer().bytes();
-    auto &hdr = seg.header();
+    ARCTICDB_DEBUG(log::version(), "Statically decoding segment with key {}", key_seg.atom_key());
+    const auto& seg = key_seg.segment();
+    const uint8_t* data = seg.buffer().data();
+    const uint8_t* begin = data;
+    const uint8_t* end = begin + seg.buffer().bytes();
+    auto& hdr = seg.header();
     auto index_fieldcount = get_index_field_count(frame);
-    data = skip_metadata_field(hdr, data);
-    context.set_descriptor(std::move(*hdr.mutable_stream_descriptor()));
+    data = skip_heading_fields(hdr, data);
+    context.set_descriptor(seg.descriptor());
+    context.set_compacted(hdr.compacted());
+    ARCTICDB_DEBUG(log::version(), "Num fields: {}", seg.descriptor().field_count());
+    const auto encoding_version = hdr.encoding_version();
+    const bool has_magic_nums = encoding_version == EncodingVersion::V2;
+    const auto& fields = hdr.body_fields();
+
+    // data == end in case we have empty data types (e.g. {EMPTYVAL, Dim0}, {EMPTYVAL, Dim1}) for which we store nothing
+    // in storage as they can be reconstructed in the type handler on the read path.
+    if (data != end || !fields.empty()) {
+        auto string_pool_data = skip_to_string_pool(hdr, data);
+        decode_string_pool(hdr, string_pool_data, begin, end, context);
+
+        auto& index_field = fields.at(0u);
+        const auto index_field_offset = data;
+        decode_index_field(frame, index_field, data, begin, end, context, encoding_version);
+        // Truncation applies only to columns that decode via the arrow path. Computed lazily
+        std::optional<FrameTruncation> truncate_range;
+        const FrameTruncation no_truncation;
+        auto truncate_range_for = [&](const TypeDescriptor& type) -> const FrameTruncation& {
+            if (read_options.output_format_for_column_type(type) != OutputFormat::ARROW)
+                return no_truncation;
+            if (!truncate_range) {
+                truncate_range = get_truncate_range(
+                        frame, context, read_query, encoding_version, index_field, index_field_offset
+                );
+            }
+            return *truncate_range;
+        };
+
+        if (context.fetch_index() && index_fieldcount > 0) {
+            handle_truncation(frame.column(0u), truncate_range_for(frame.column(0u).type()));
+        }
+
+        StaticColumnMappingIterator it(context, index_fieldcount);
+        if (it.invalid())
+            return;
+
+        while (it.has_next()) {
+            advance_skipped_cols(data, it, fields, hdr); // if we have column filter
+            if (has_magic_nums)
+                util::check_magic_in_place<ColumnMagic>(data);
+
+            auto& encoded_field = fields.at(it.source_field_pos());
+            util::check(
+                    it.source_field_pos() < size_t(fields.size()),
+                    "Field index out of range: {} !< {}",
+                    it.source_field_pos(),
+                    fields.size()
+            );
+            auto field_name = context.descriptor().fields(it.source_field_pos()).name();
+            auto& column = frame.column(it.dest_col());
+            ColumnMapping mapping{
+                    frame, it.dest_col(), it.source_field_pos(), context
+            }; // where to write in the output frame
+
+            mapping.set_truncate(truncate_range_for(mapping.dest_type_desc_));
+
+            check_type_compatibility(mapping, field_name, it.source_col(), it.dest_col());
+            check_data_left_for_subsequent_fields(data, end, it, context);
+
+            decode_or_expand(
+                    data,
+                    column,
+                    encoded_field,
+                    shared_data,
+                    handler_data,
+                    encoding_version,
+                    mapping,
+                    context.string_pool_ptr(),
+                    read_options
+            );
+
+            ARCTICDB_TRACE(
+                    log::codec(), "Decoded or expanded static column {} to position {}", field_name, data - begin
+            );
+
+            it.advance();
+            if (it.at_end_of_selected()) {
+                advance_to_end(data, it, fields, hdr);
+                break;
+            } else if (has_magic_nums) {
+                util::check_magic_in_place<ColumnMagic>(data);
+            }
+        }
+    }
+    ARCTICDB_TRACE(log::codec(), "Frame decoded into static schema");
+}
+
+static void check_mapping_type_compatibility(const ColumnMapping& m) {
+    util::check(
+            is_valid_type_promotion_to_target(m.source_type_desc_, m.dest_type_desc_),
+            "Can't promote type {} to type {} in field {}",
+            m.source_type_desc_,
+            m.dest_type_desc_,
+            m.frame_field_descriptor_.name()
+    );
+}
+
+static void decode_into_frame_dynamic(
+        SegmentInMemory& frame, PipelineContextRow& context, const storage::KeySegmentPair& key_seg,
+        const DecodePathData& shared_data, std::any& handler_data, const ReadQuery& read_query,
+        const ReadOptions& read_options
+) {
+    ARCTICDB_SAMPLE_DEFAULT(DecodeIntoFrame)
+    ARCTICDB_DEBUG(log::version(), "Dynamically decoding segment with key {}", key_seg.atom_key());
+    const auto& seg = key_seg.segment();
+    const uint8_t* data = seg.buffer().data();
+    const uint8_t* begin = data;
+    const uint8_t* end = begin + seg.buffer().bytes();
+    auto& hdr = seg.header();
+    auto index_fieldcount = get_index_field_count(frame);
+    data = skip_heading_fields(hdr, data);
+    context.set_descriptor(std::make_shared<StreamDescriptor>(seg.descriptor()));
     context.set_compacted(hdr.compacted());
 
-    if (data != end) {
-        decode_index_field(frame, hdr, data, begin, end, context);
+    const auto encoding_version = hdr.encoding_version();
+    const bool has_magic_numbers = encoding_version == EncodingVersion::V2;
+
+    if (!hdr.body_fields().empty()) {
+        auto string_pool_data = skip_to_string_pool(hdr, data);
+        decode_string_pool(hdr, string_pool_data, begin, end, context);
+
+        const auto& fields = hdr.body_fields();
+        auto& index_field = fields.at(0u);
+        auto index_field_offset = data;
+        decode_index_field(frame, index_field, data, begin, end, context, encoding_version);
+        // Truncation applies only to columns that decode via the arrow path. Computed lazily
+        std::optional<FrameTruncation> truncate_range;
+        const FrameTruncation no_truncation;
+        auto truncate_range_for = [&](const TypeDescriptor& type) -> const FrameTruncation& {
+            if (read_options.output_format_for_column_type(type) != OutputFormat::ARROW) {
+                return no_truncation;
+            }
+            if (!truncate_range) {
+                truncate_range = get_truncate_range(
+                        frame, context, read_query, encoding_version, index_field, index_field_offset
+                );
+            }
+            return *truncate_range;
+        };
+
+        // Index-only frames have no columns
+        if (index_fieldcount > 0) {
+            handle_truncation(frame.column(0u), truncate_range_for(frame.column(0u).type()));
+        }
+        auto truncated_column_indices = std::unordered_set<size_t>{};
 
         auto field_count = context.slice_and_key().slice_.col_range.diff() + index_fieldcount;
         for (auto field_col = index_fieldcount; field_col < field_count; ++field_col) {
-            auto &encoded_field_info = hdr.fields(static_cast<int>(field_col));
             auto field_name = context.descriptor().fields(field_col).name();
-            // TODO: In case of sparse bitmap we might need to skip more bytes in segment?
-
-            auto frame_loc_opt = frame.column_index(field_name);
-            if (!frame_loc_opt) {
-                // Column is not selected in the output frame.
-                data += encoding_size::compressed_size(encoded_field_info.ndarray());
+            auto& encoded_field = fields.at(field_col);
+            auto column_output_destination = frame.column_index(field_name);
+            if (!column_output_destination) {
+                advance_field_size(encoded_field, data, has_magic_numbers);
                 continue;
             }
 
-            auto dst_col = frame_loc_opt.value();
-            auto& buffer = frame.column(static_cast<position_t>(dst_col)).data().buffer();
-            if(ColumnMapping m{frame, dst_col, field_col, context};!trivially_compatible_types(m.source_type_desc_, m.dest_type_desc_)) {
-                util::check(static_cast<bool>(has_valid_type_promotion(m.source_type_desc_, m.dest_type_desc_)), "Can't promote type {} to type {} in field {}",
-                            m.source_type_desc_, m.dest_type_desc_, m.frame_field_descriptor_.name());
+            auto dst_col = *column_output_destination;
+            auto& column = frame.column(dst_col);
+            ColumnMapping mapping{frame, dst_col, field_col, context};
+            check_mapping_type_compatibility(mapping);
+            const auto& column_truncation = truncate_range_for(mapping.dest_type_desc_);
+            mapping.set_truncate(column_truncation);
 
-                    m.dest_type_desc_.visit_tag([&buffer, &m, &data, &encoded_field_info] (auto dest_desc_tag) {
-                        using DestinationType =  typename decltype(dest_desc_tag)::DataTypeTag::raw_type;
-                        m.source_type_desc_.visit_tag([&buffer, &m, &data, &encoded_field_info] (auto src_desc_tag ) {
-                            using SourceType =  typename decltype(src_desc_tag)::DataTypeTag::raw_type;
-                            if constexpr(std::is_arithmetic_v<SourceType> && std::is_arithmetic_v<DestinationType>) {
-                                const auto src_bytes = sizeof_datatype(m.source_type_desc_) * m.num_rows_;
-                                Buffer tmp_buf{src_bytes};
-                                decode_or_expand(data, tmp_buf.data(), encoded_field_info, m.source_type_desc_, src_bytes);
-                                auto src_ptr = reinterpret_cast<SourceType *>(tmp_buf.data());
-                                auto dest_ptr = reinterpret_cast<DestinationType *>(buffer.data() + m.offset_bytes_);
-                                for (auto i = 0u; i < m.num_rows_; ++i) {
-                                    *dest_ptr++ = static_cast<DestinationType>(*src_ptr++);
-                                }
-                            }
-                            else {
-                                util::raise_rte("Can't promote type {} to type {} in field {}", m.source_type_desc_, m.dest_type_desc_, m.frame_field_descriptor_.name());
-                            }
-                        });
-                    });
-                    ARCTICDB_TRACE(log::codec(), "Decoded column {} to position {}", m.frame_field_descriptor_.name(), data - begin);
-            } else {
-                ARCTICDB_TRACE(log::storage(), "Creating data slice at {} with total size {} ({} rows)", m.offset_bytes_, m.dest_bytes_,
-                                     context.slice_and_key().slice_.row_range.diff());
-                util::check(data != end,
-                            "Reached end of input block with {} fields to decode",
-                            field_count - field_col);
-
-                decode_or_expand(data, buffer.data() + m.offset_bytes_, encoded_field_info, m.source_type_desc_, m.dest_bytes_);
+            if (column_truncation.requires_truncation()) {
+                truncated_column_indices.insert(dst_col);
             }
-            ARCTICDB_TRACE(log::codec(), "Decoded column {} to position {}", frame.field(dst_col).name(), data - begin);
+            util::check(
+                    data != end || source_is_empty(mapping),
+                    "Reached end of input block with {} fields to decode",
+                    field_count - field_col
+            );
+
+            decode_or_expand(
+                    data,
+                    column,
+                    encoded_field,
+                    shared_data,
+                    handler_data,
+                    encoding_version,
+                    mapping,
+                    context.string_pool_ptr(),
+                    read_options
+            );
+            ARCTICDB_TRACE(
+                    log::codec(),
+                    "Decoded or expanded dynamic column {} to position {}",
+                    frame.field(dst_col).name(),
+                    data - begin
+            );
         }
 
-        decode_string_pool(hdr, data, begin, end, context);
+        // We decode only the columns in `seg` and they are truncated during decoding. We need to truncate the
+        // remaining columns in `frame` that were not present in `seg`.
+        if (read_query.has_row_filtering()) {
+            for (auto frame_col = index_fieldcount; frame_col < frame.descriptor().field_count(); ++frame_col) {
+                if (!truncated_column_indices.contains(frame_col)) {
+                    auto& column = frame.column(frame_col);
+                    handle_truncation(column, truncate_range_for(column.type()));
+                }
+            }
+        }
+    } else {
+        ARCTICDB_DEBUG(log::version(), "Empty segment");
     }
 }
 
@@ -337,695 +855,332 @@ void decode_into_frame_dynamic(
  * to the appropriate slice if the field is missing in that slice.
  */
 class NullValueReducer {
-    Column &column_;
+    Column& column_;
+    const int type_bytes_;
     std::shared_ptr<PipelineContext> context_;
-    SegmentInMemory frame_;
+    // All positions are with respect to the global frame
+    size_t frame_offset_;
+    size_t first_pos_;
+    size_t last_pos_;
     size_t pos_;
+    size_t column_block_idx_;
+    DecodePathData shared_data_;
+    std::shared_ptr<std::any> handler_data_;
+    const OutputFormat output_format_;
+    ReadOptions read_options_;
+    std::optional<Value> default_value_;
 
-public:
+  public:
     NullValueReducer(
-        Column &column,
-        std::shared_ptr<PipelineContext> &context,
-        SegmentInMemory frame) :
+            Column& column, std::shared_ptr<PipelineContext>& context, SegmentInMemory frame,
+            DecodePathData shared_data, std::shared_ptr<std::any> handler_data, OutputFormat output_format,
+            std::optional<Value> default_value = {}, const ReadOptions& read_options = {}
+    ) :
         column_(column),
+        type_bytes_(column_.type().get_type_bytes()),
         context_(context),
-        frame_(std::move(frame)),
-        pos_(frame_.offset()) {
+        frame_offset_(frame.offset()),
+        column_block_idx_(0),
+        shared_data_(std::move(shared_data)),
+        handler_data_(handler_data),
+        output_format_(output_format),
+        read_options_(read_options),
+        default_value_(default_value) {
+        if (column_.data().buffer().allocation_type() != AllocationType::DETACHABLE) {
+            // Non-detachable buffers are never truncated, so we can just set the first and last positions to the frame
+            // bounds. We can't rely on block_offsets in this case.
+            first_pos_ = frame_offset_;
+            last_pos_ = frame_offset_ + frame.row_count();
+        } else if (column_.block_offsets().empty()) {
+            // It is possible after truncation to have a column with no blocks. In this case we want applying the
+            // NullValueReducer to be a no-op
+            first_pos_ = frame_offset_;
+            last_pos_ = frame_offset_;
+        } else {
+            // When the frame is truncated, we need to look at the block offsets to determine the actual first and last
+            // positions
+            first_pos_ = frame_offset_ + column_.block_offsets().front() / type_bytes_;
+            last_pos_ = frame_offset_ + column_.block_offsets().back() / type_bytes_;
+        }
+        pos_ = first_pos_;
     }
 
-    [[nodiscard]] size_t cursor(const PipelineContextRow &context_row) const {
+    [[nodiscard]] static size_t cursor(const PipelineContextRow& context_row) {
         return context_row.slice_and_key().slice_.row_range.first;
     }
 
-    void reduce(PipelineContextRow &context_row){
-        auto &slice_and_key = context_row.slice_and_key();
-        auto sz_to_advance = slice_and_key.slice_.row_range.diff();
-        auto current_pos = context_row.slice_and_key().slice_.row_range.first;
-        if (current_pos != pos_) {
-            auto num_rows = current_pos - pos_;
-            column_.default_initialize_rows(pos_ - frame_.offset(), num_rows, false);
-            pos_ = current_pos + sz_to_advance;
+    void backfill_all_zero_validity_bitmaps_up_to(size_t up_to_block_offset) {
+        // Fills up all validity bitmaps with zeros from `column_block_idx_` until reaching `up_to_block_offset`.
+        const auto& block_offsets = column_.block_offsets();
+        util::check(
+                up_to_block_offset <= block_offsets.back(),
+                "up_to_block_offset {} outside of range {}",
+                up_to_block_offset,
+                block_offsets.back()
+        );
+        for (; column_block_idx_ + 1 < block_offsets.size() && block_offsets.at(column_block_idx_) < up_to_block_offset;
+             ++column_block_idx_) {
+            auto rows = (block_offsets.at(column_block_idx_ + 1) - block_offsets.at(column_block_idx_)) / type_bytes_;
+            create_dense_bitmap_all_zeros(
+                    block_offsets.at(column_block_idx_), rows, column_, AllocationType::DETACHABLE
+            );
         }
-        else
-            pos_ += sz_to_advance;
+    }
+
+    void backfill_up_to_frame_offset(size_t up_to) {
+        if (pos_ != up_to) {
+            const auto num_rows = up_to - pos_;
+            const auto start_row = pos_ - frame_offset_;
+            const auto end_row = up_to - frame_offset_;
+            if (const std::shared_ptr<TypeHandler>& handler = get_type_handler(output_format_, column_.type());
+                handler) {
+                auto type_size = data_type_size(column_.type());
+                handler->default_initialize(
+                        column_.buffer(),
+                        start_row * type_size,
+                        num_rows * type_size,
+                        shared_data_,
+                        *handler_data_,
+                        read_options_
+                );
+            } else if (output_format_ != OutputFormat::ARROW || default_value_.has_value()) {
+                // Arrow does not care what values are in the main buffer where the validity bitmap is zero
+                column_.default_initialize_rows(start_row, num_rows, false, default_value_);
+            }
+            if (output_format_ == OutputFormat::ARROW && !default_value_.has_value()) {
+                backfill_all_zero_validity_bitmaps_up_to(end_row * type_bytes_);
+            }
+        }
+    }
+
+    void reduce(PipelineContextRow& context_row) {
+        auto& slice_and_key = context_row.slice_and_key();
+        // It is possible for the slice to start before `pos_` if the first slice was truncated.
+        auto up_to = std::max(first_pos_, context_row.slice_and_key().slice_.row_range.first);
+        backfill_up_to_frame_offset(up_to);
+        // It is possible for the slice to end after the frame end if the last slice was truncated.
+        pos_ = std::min(last_pos_, slice_and_key.slice_.row_range.second);
+        if (output_format_ == OutputFormat::ARROW) {
+            ++column_block_idx_;
+        }
     }
 
     void finalize() {
-        auto total_rows = frame_.row_count();
-        auto end =  frame_.offset() + total_rows;
-        if(pos_ != end) {
-            util::check(pos_ < end, "Overflow in finalize {} > {}", pos_, end);
-            auto num_rows =  end - pos_;
-            column_.default_initialize_rows(pos_ - frame_.offset(), num_rows, false);
-        }
+        util::check(pos_ <= last_pos_, "Overflow in finalize {} > {}", pos_, last_pos_);
+        backfill_up_to_frame_offset(last_pos_);
     }
 };
-
-size_t get_max_string_size_in_column(
-        ChunkedBuffer &src_buffer,
-        std::shared_ptr<PipelineContext> &context,
-        SegmentInMemory &frame,
-        const FieldDescriptor::Proto &frame_field,
-        const FrameSliceMap& slice_map,
-        bool check_all) {
-    const auto column_data = slice_map.columns_.find(frame_field.name());
-    util::check(column_data != slice_map.columns_.end(), "Data for column {} was not generated in map", frame_field.name());
-    auto column_width = size_t{0};
-
-    for (const auto &row : column_data->second) {
-        PipelineContextRow context_row{context, row.second.context_index_};
-        size_t string_size = 0;
-        if(check_all || context_row.compacted()) {
-            string_size = get_max_string_size(context_row, src_buffer, frame.offset());
-        } else {
-            string_size = get_first_string_size(context_row, src_buffer, frame.offset());
-        }
-
-        column_width = std::max(
-            column_width,
-            std::max(column_width, string_size)
-        );
-    }
-
-    return column_width;
-}
-
-class StringReducer {
-protected:
-    Column& column_;
-    std::shared_ptr<PipelineContext> context_;
-    SegmentInMemory frame_;
-    const FieldDescriptor::Proto frame_field_;
-    size_t row_ ;
-    ChunkedBuffer& src_buffer_;
-    size_t column_width_;
-    ChunkedBuffer dest_buffer_;
-    uint8_t *dst_;
-
-public:
-    StringReducer(
-        Column& column,
-        std::shared_ptr<PipelineContext> context,
-        SegmentInMemory frame,
-        const FieldDescriptor::Proto& frame_field,
-        size_t alloc_width) :
-        column_(column),
-        context_(std::move(context)),
-        frame_(std::move(frame)),
-        frame_field_(frame_field),
-        row_(0),
-        src_buffer_(column.data().buffer()),
-        column_width_(alloc_width),
-        dest_buffer_(ChunkedBuffer::presized(frame_.row_count() * column_width_)),
-        dst_(dest_buffer_.data()) {
-        std::memset(dest_buffer_.data(), 0, dest_buffer_.bytes());
-    }
-
-    virtual void finalize() {
-    }
-
-    virtual ~StringReducer() {
-        src_buffer_ = std::move(dest_buffer_);
-        column_.set_inflated(frame_.row_count());
-    }
-
-public:
-    virtual void reduce(PipelineContextRow& context_row, size_t column_index) = 0;
-};
-
-using LockType = folly::SpinLock;
-
-class EmptyDynamicStringReducer {
-protected:
-    Column& column_;
-    SegmentInMemory frame_;
-    const FieldDescriptor::Proto frame_field_;
-    size_t row_ ;
-    ChunkedBuffer& src_buffer_;
-    size_t column_width_;
-    ChunkedBuffer dest_buffer_;
-    uint8_t *dst_;
-    PyObject** ptr_dest_;
-    std::shared_ptr<LockType> lock_;
-    std::shared_ptr<PyObject> py_nan_;
-
-public:
-    EmptyDynamicStringReducer(
-        Column& column,
-        SegmentInMemory frame,
-        const FieldDescriptor::Proto& frame_field,
-        size_t alloc_width,
-        std::shared_ptr<LockType> spinlock) :
-        column_(column),
-        frame_(std::move(frame)),
-        frame_field_(frame_field),
-        row_(0),
-        src_buffer_(column.data().buffer()),
-        column_width_(alloc_width),
-        dest_buffer_(ChunkedBuffer::presized(frame_.row_count() * column_width_)),
-        dst_(dest_buffer_.data()),
-        ptr_dest_(reinterpret_cast<PyObject**>(dst_)),
-        lock_(std::move(spinlock)),
-        py_nan_(create_py_nan(lock_),[lock=lock_](PyObject* py_obj) {
-            lock->lock();
-            Py_DECREF(py_obj);
-            lock->unlock(); }) {
-    }
-
-    ~EmptyDynamicStringReducer() {
-        src_buffer_ = std::move(dest_buffer_);
-        column_.set_inflated(frame_.row_count());
-    }
-
-    void reduce(size_t end) {
-        auto none = py::none{};
-        auto ptr_src = get_offset_ptr_at(row_, src_buffer_);
-        auto non_counter = 0u;
-        for (; row_ < end; ++row_, ++ptr_src, ++ptr_dest_) {
-            auto offset = *ptr_src;
-            if (offset == not_a_string()) {
-                ++non_counter;
-                *ptr_dest_ = none.ptr();
-            } else if (offset == nan_placeholder()) {
-                *ptr_dest_ = py_nan_.get();
-                Py_INCREF(py_nan_.get());
-            } else {
-                util::raise_rte("Got unexpected offset in default initialization column");
-            }
-        }
-
-        if(non_counter != 0u) {
-            lock_->lock();
-            for(auto j = 0u; j < non_counter; ++j)
-                none.inc_ref();
-            lock_->unlock();
-        }
-    }
-};
-
-class FixedStringReducer : public StringReducer{
-public:
-    FixedStringReducer(
-        Column& column,
-        std::shared_ptr<PipelineContext> &context,
-        SegmentInMemory frame,
-        const FieldDescriptor::Proto& frame_field,
-        size_t alloc_width) :
-        StringReducer(column, context, std::move(frame), frame_field, alloc_width) {
-    }
-
-    void reduce(PipelineContextRow& context_row, size_t) override {
-        size_t end = context_row.slice_and_key().slice_.row_range.second - frame_.offset();
-        for (; row_ < end; ++row_) {
-            auto val = get_string_from_buffer(row_, src_buffer_, context_row.string_pool());
-                util::variant_match(val,
-                    [&] (std::string_view sv) {
-                        std::memcpy(dst_, sv.data(), sv.size());
-                },
-                [&] (StringPool::offset_t ) {
-                    memset(dst_, 0, column_width_);
-                });
-            dst_ += column_width_;
-        }
-    }
-};
-
-class UnicodeConvertingStringReducer : public StringReducer {
-    static constexpr size_t UNICODE_PREFIX = 4;
-    arcticdb::PortableEncodingConversion conv_;
-    uint8_t *buf_;
-
-public:
-    UnicodeConvertingStringReducer(
-        Column &column,
-        std::shared_ptr<PipelineContext> context,
-        SegmentInMemory frame,
-        const FieldDescriptor::Proto& frame_field,
-        size_t alloc_width) :
-        StringReducer(column, std::move(context), std::move(frame), std::move(frame_field), alloc_width * UNICODE_WIDTH),
-        conv_("UTF32", "UTF8"),
-        buf_(new uint8_t[column_width_ + UNICODE_PREFIX]) {
-    }
-
-    void reduce(PipelineContextRow &context_row, size_t) override {
-        size_t end = context_row.slice_and_key().slice_.row_range.second - frame_.offset();
-        for (; row_ < end; ++row_) {
-            auto val = get_string_from_buffer(row_, src_buffer_, context_row.string_pool());
-            util::variant_match(val,
-                                [&] (std::string_view sv) {
-                                    memset(buf_, 0, column_width_);
-                                    auto success = conv_.convert(sv.data(), sv.size(), buf_, column_width_);
-                                    util::check(success, "Failed to convert utf8 to utf32 for string {}", sv);
-                                    memcpy(dst_, buf_, column_width_);
-                                },
-                                [&] (StringPool::offset_t ) {
-                                    memset(dst_, 0, column_width_);
-                                });
-
-            dst_ += column_width_;
-        }
-    }
-
-    ~UnicodeConvertingStringReducer() override {
-        delete[] buf_;
-    }
-};
-
-
-namespace {
-
-enum class PyStringConstructor {
-    Unicode_FromUnicode,
-    Unicode_FromStringAndSize,
-    Bytes_FromStringAndSize
-};
-
-inline PyStringConstructor get_string_constructor(bool has_type_conversion, bool is_utf) {
-    if (is_utf) {
-        if (has_type_conversion) {
-            return PyStringConstructor::Unicode_FromUnicode;
-
-        } else {
-            return PyStringConstructor::Unicode_FromStringAndSize;
-
-        }
-    } else {
-        return PyStringConstructor::Bytes_FromStringAndSize;
-    }
-}
-}
-
-using UniqueStringMapType = folly::ConcurrentHashMap<std::string_view, PyObject*>;
-
-class DynamicStringReducer : public StringReducer {
-    PyObject** ptr_dest_;
-    std::shared_ptr<UniqueStringMapType> unique_string_map_;
-    std::shared_ptr<PyObject> py_nan_;
-    std::shared_ptr<LockType> lock_;
-    bool do_lock_ = false;
-
-    struct UnicodeFromUnicodeCreator {
-        static PyObject* create(std::string_view sv, bool) {
-            const auto actual_length = std::min(sv.size() / UNICODE_WIDTH, wcslen(reinterpret_cast<const wchar_t *>(sv.data())));
-            return PyUnicode_FromKindAndData(PyUnicode_4BYTE_KIND, reinterpret_cast<const UnicodeType*>(sv.data()), actual_length);
-        }
-    };
-
-    struct UnicodeFromStringAndSizeCreator {
-        static PyObject* create(std::string_view sv, bool) {
-            const auto actual_length = sv.size();
-            return PyUnicode_FromStringAndSize(sv.data(), actual_length);
-        }
-    };
-
-    struct BytesFromStringAndSizeCreator {
-        static PyObject* create(std::string_view sv, bool has_type_conversion) {
-            const auto actual_length = has_type_conversion ? std::min(sv.size(), strlen(sv.data())) : sv.size();
-            return PYBIND11_BYTES_FROM_STRING_AND_SIZE(sv.data(), actual_length);
-        }
-    };
-
-    template<typename StringCreator, typename LockPolicy>
-    void assign_strings_shared(size_t end, const StringPool::offset_t* ptr_src, bool has_type_conversion, const StringPool& string_pool) {
-        LockPolicy::lock(*lock_);
-        auto none = std::make_unique<py::none>(py::none{});
-        LockPolicy::unlock(*lock_);
-        size_t none_count = 0u;
-        for (; row_ < end; ++row_, ++ptr_src, ++ptr_dest_) {
-            auto offset = *ptr_src;
-            if(offset == not_a_string()) {
-                *ptr_dest_ = none->ptr();
-                ++none_count;
-            } else if (offset == nan_placeholder()) {
-                *ptr_dest_ = py_nan_.get();
-                Py_INCREF(py_nan_.get());
-            } else {
-                const auto sv = get_string_from_pool(offset, string_pool);
-                if (auto it = unique_string_map_->find(sv); it != unique_string_map_->end()) {
-                    *ptr_dest_ = it->second;
-                    LockPolicy::lock(*lock_);
-                    Py_INCREF(*ptr_dest_);
-                    LockPolicy::unlock(*lock_);
-                } else {
-                    LockPolicy::lock(*lock_);
-                    *ptr_dest_ = StringCreator::create(sv, has_type_conversion) ;
-                    Py_INCREF(*ptr_dest_);
-                    LockPolicy::unlock(*lock_);
-                    unique_string_map_->emplace(sv, *ptr_dest_);
-                }
-            }
-        }
-        LockPolicy::lock(*lock_);
-        for(auto i = 0u; i < none_count; ++i)
-            Py_INCREF(none->ptr());
-
-        none.reset();
-        LockPolicy::unlock(*lock_);
-    }
-
-
-    template<typename StringCreator, typename LockPolicy>
-    void assign_strings_local(size_t end, const StringPool::offset_t* ptr_src, bool has_type_conversion, const StringPool& string_pool) {
-        LockPolicy::lock(*lock_);
-        auto none = std::make_unique<py::none>(py::none{});
-        LockPolicy::unlock(*lock_);
-        size_t none_count = 0u;
-        emilib::HashMap<StringPool::offset_t, std::pair<PyObject*, folly::SpinLock>> local_map;
-        local_map.reserve(end - row_);
-        // TODO this is no good for non-contigous blocks, but we currently expect
-        // output data to be contiguous
-        for (; row_ < end; ++row_, ++ptr_src, ++ptr_dest_) {
-            auto offset = *ptr_src;
-            if(offset == not_a_string()) {
-                *ptr_dest_ = none->ptr();
-                ++none_count;
-            } else if (offset == nan_placeholder()) {
-                *ptr_dest_ = py_nan_.get();
-                Py_INCREF(py_nan_.get());
-            } else {
-                auto it = local_map.find(offset);
-                if(it != local_map.end()) {
-                    *ptr_dest_ = it->second.first;
-                    LockPolicy::lock(it->second.second);
-                    Py_INCREF(*ptr_dest_);
-                    LockPolicy::unlock(it->second.second);
-                } else {
-                    const auto sv = get_string_from_pool(offset, string_pool);
-                    LockPolicy::lock(*lock_);
-                    *ptr_dest_ = StringCreator::create(sv, has_type_conversion);
-                    LockPolicy::unlock(*lock_);
-                    PyObject* dest = *ptr_dest_;
-                    local_map.insert_unique(std::move(offset), std::make_pair(std::move(dest), folly::SpinLock{}));
-                }
-            }
-        }
-
-        LockPolicy::lock(*lock_);
-        for(auto i = 0u; i < none_count; ++i)
-            Py_INCREF(none->ptr());
-
-        none.reset();
-        LockPolicy::unlock(*lock_);
-    }
-
-    template<typename LockPolicy>
-    inline void process_string_views(
-        bool has_type_conversion,
-        bool is_utf,
-        size_t end,
-        const StringPool::offset_t* ptr_src,
-        const StringPool& string_pool) {
-        auto string_constructor = get_string_constructor(has_type_conversion, is_utf);
-
-        switch(string_constructor) {
-        case PyStringConstructor::Unicode_FromUnicode:
-            if(unique_string_map_)
-                assign_strings_shared<UnicodeFromUnicodeCreator, LockPolicy>(end, ptr_src, has_type_conversion, string_pool);
-            else
-                assign_strings_local<UnicodeFromUnicodeCreator, LockPolicy>(end, ptr_src, has_type_conversion, string_pool);
-            break;
-        case PyStringConstructor::Unicode_FromStringAndSize:
-            if(unique_string_map_)
-                assign_strings_shared<UnicodeFromStringAndSizeCreator, LockPolicy>(end, ptr_src, has_type_conversion, string_pool);
-            else
-                assign_strings_local<UnicodeFromStringAndSizeCreator, LockPolicy>(end, ptr_src, has_type_conversion, string_pool);
-            break;
-        case PyStringConstructor::Bytes_FromStringAndSize:
-            if(unique_string_map_)
-                assign_strings_shared<BytesFromStringAndSizeCreator, LockPolicy>(end, ptr_src, has_type_conversion, string_pool);
-            else
-                assign_strings_local<BytesFromStringAndSizeCreator, LockPolicy>(end, ptr_src, has_type_conversion, string_pool);
-            break;
-        }
-    }
-
-public:
-    DynamicStringReducer(
-        Column& column,
-        std::shared_ptr<PipelineContext> &context,
-        SegmentInMemory frame,
-        FieldDescriptor::Proto frame_field,
-        std::shared_ptr<UniqueStringMapType> unique_string_map,
-        std::shared_ptr<PyObject> py_nan,
-        std::shared_ptr<LockType> lock,
-        bool do_lock) :
-        StringReducer(column, context, std::move(frame), frame_field, sizeof(StringPool::offset_t)),
-        ptr_dest_(reinterpret_cast<PyObject**>(dst_)),
-        unique_string_map_(std::move(unique_string_map)),
-        py_nan_(py_nan),
-        lock_(std::move(lock)),
-        do_lock_(do_lock) {
-            if(!py_nan_)
-                py_nan_ = std::shared_ptr<PyObject>(create_py_nan(lock_),[lock=lock_](PyObject* py_obj) {
-                    lock->lock();
-                    Py_DECREF(py_obj);
-                    lock->unlock();
-                });
-            util::check(static_cast<bool>(py_nan_), "Got null nan in string reducer");
-    }
-
-    struct LockActive {
-        static void lock(LockType& lock) {
-            lock.lock();
-        }
-
-        static void unlock(LockType& lock) {
-            lock.unlock();
-        }
-    };
-
-    struct LockDisabled {
-        static void lock(LockType&) { }
-
-        static void unlock(LockType&) { }
-    };
-
-    void reduce(PipelineContextRow& context_row, size_t column_index) override {
-        const auto& segment_descriptor = context_row.descriptor();
-        const auto& segment_field = segment_descriptor[column_index];
-
-        google::protobuf::util::MessageDifferencer diff;
-        auto has_type_conversion = !diff.Compare(frame_field_.type_desc(), segment_field.type_desc());
-        util::check(!has_type_conversion || trivially_compatible_types(frame_field_.type_desc(), segment_field.type_desc()),
-                    "Cannot convert from type {} to {} in frame field", frame_field_.type_desc(), segment_field.type_desc());
-
-        auto is_utf = is_utf_type(slice_value_type(data_type_from_proto(frame_field_.type_desc())));
-        size_t end =  context_row.slice_and_key().slice_.row_range.second - frame_.offset();
-
-        auto ptr_src = get_offset_ptr_at(row_, src_buffer_);
-        if(do_lock_)
-            process_string_views<LockActive>(has_type_conversion, is_utf, end, ptr_src, context_row.string_pool());
-        else
-            process_string_views<LockDisabled>(has_type_conversion, is_utf, end, ptr_src, context_row.string_pool());
-    }
-
-    void finalize() override {
-        auto total_rows = frame_.row_count();
-        if(row_!= total_rows) {
-            auto none = py::none{};
-            const auto diff = total_rows - row_;
-            for(; row_ < total_rows; ++row_, ++ptr_dest_) {
-                *ptr_dest_ = none.ptr();
-            }
-
-            lock_->lock();
-            for(auto i = 0u; i < diff; ++i) {
-                none.inc_ref();
-            }
-            lock_->unlock();
-        }
-    }
-};
-
-bool was_coerced_from_dynamic_to_fixed(DataType field_type, const Column& column) {
-    return field_type == DataType::UTF_FIXED64
-        && column.has_orig_type()
-        && column.orig_type().data_type() == DataType::UTF_DYNAMIC64;
-}
-
-std::unique_ptr<StringReducer> get_string_reducer(
-    Column& column,
-    std::shared_ptr<PipelineContext>& context,
-    SegmentInMemory frame,
-    const FieldDescriptor::Proto& frame_field,
-    const FrameSliceMap& slice_map,
-    std::shared_ptr<UniqueStringMapType>& unique_string_map,
-    std::shared_ptr<PyObject> py_nan,
-    std::shared_ptr<LockType>& spinlock,
-    bool do_lock
-    ) {
-    const auto& field_type = data_type_from_proto(frame_field.type_desc());
-    std::unique_ptr<StringReducer> string_reducer;
-
-    if (is_fixed_string_type(field_type)) {
-        if (was_coerced_from_dynamic_to_fixed(field_type, column)) {
-            const auto alloc_width = get_max_string_size_in_column(column.data().buffer(), context, frame, frame_field, slice_map, true);
-            string_reducer = std::make_unique<UnicodeConvertingStringReducer>(column, context, frame, frame_field, alloc_width);
-        } else {
-            const auto alloc_width = get_max_string_size_in_column(column.data().buffer(), context, frame, frame_field, slice_map, false);
-            string_reducer = std::make_unique<FixedStringReducer>(column, context, frame, frame_field, alloc_width);
-        }
-    } else {
-        string_reducer = std::make_unique<DynamicStringReducer>(column, context, frame, frame_field, unique_string_map, py_nan, spinlock, do_lock);
-    }
-    return string_reducer;
-}
 
 struct ReduceColumnTask : async::BaseTask {
     SegmentInMemory frame_;
     size_t column_index_;
     std::shared_ptr<FrameSliceMap> slice_map_;
     std::shared_ptr<PipelineContext> context_;
-    std::shared_ptr<UniqueStringMapType> unique_string_map_;
-    std::shared_ptr<PyObject> py_nan_;
-    std::shared_ptr<LockType> lock_;
-    bool dynamic_schema_;
-    bool do_lock_;
+    DecodePathData shared_data_;
+    std::shared_ptr<std::any> handler_data_;
+    ReadOptions read_options_;
 
     ReduceColumnTask(
-        const SegmentInMemory& frame,
-        size_t c,
-        std::shared_ptr<FrameSliceMap> slice_map,
-        std::shared_ptr<PipelineContext>& context,
-        std::shared_ptr<UniqueStringMapType> unique_string_map,
-        std::shared_ptr<PyObject> py_nan,
-        std::shared_ptr<LockType> lock,
-        bool dynamic_schema,
-        bool do_lock) :
-        frame_(frame),
+            SegmentInMemory frame, size_t c, std::shared_ptr<FrameSliceMap> slice_map,
+            std::shared_ptr<PipelineContext>& context, DecodePathData shared_data,
+            std::shared_ptr<std::any> handler_data, const ReadOptions& read_options
+    ) :
+        frame_(std::move(frame)),
         column_index_(c),
         slice_map_(std::move(slice_map)),
         context_(context),
-        unique_string_map_(std::move(unique_string_map)),
-        py_nan_(py_nan),
-        lock_(std::move(lock)),
-        dynamic_schema_(dynamic_schema),
-        do_lock_(do_lock) {
-    }
+        shared_data_(std::move(shared_data)),
+        handler_data_(handler_data),
+        read_options_(read_options) {}
 
     folly::Unit operator()() {
-        const auto &frame_field = frame_.field(column_index_);
-        const auto field_type = data_type_from_proto(frame_field.type_desc());
-        auto &column = frame_.column(static_cast<position_t>(column_index_));
-
+        const auto& frame_field = frame_.field(column_index_);
+        const auto field_type = frame_field.type().data_type();
+        auto& column = frame_.column(column_index_);
+        const auto dynamic_schema = read_options_.dynamic_schema().value_or(false);
         const auto column_data = slice_map_->columns_.find(frame_field.name());
-        if(dynamic_schema_ && column_data == slice_map_->columns_.end()) {
-            column.default_initialize_rows(0, frame_.row_count(), false);
-            bool dynamic_type = is_dynamic_string_type(field_type);
-            if(dynamic_type) {
-                EmptyDynamicStringReducer reducer(column, frame_, frame_field, sizeof(StringPool::offset_t), lock_);
-                reducer.reduce(frame_.row_count());
+        const auto& name = frame_field.name();
+        const std::optional<Value> default_value = [&]() -> std::optional<Value> {
+            const auto& default_values = context_->output_default_values();
+            if (auto it = default_values.find(std::string(name)); it != default_values.end()) {
+                return it->second;
             }
-        } else {
-            if(dynamic_schema_) {
-                NullValueReducer null_reducer{column, context_, frame_};
-                for (const auto &row : column_data->second) {
+            return {};
+        }();
+
+        auto output_format_for_column = read_options_.output_format_for_column_type(column.type());
+        if (dynamic_schema && column_data == slice_map_->columns_.end()) {
+            if (is_fixed_string_type(field_type)) {
+                // Special case where we have a fixed-width string column that is all null (e.g. dynamic schema
+                // where this column was not present in any of the read row-slices)
+                // All other column types are allocated in the output frame as detachable by default since we know
+                // we will be handing them off to Python to free. This is not the case for fixed-width string
+                // columns, since the buffer still contains string pool offsets at this point, and so will usually
+                // be swapped out with the inflated strings buffer. However, if there are no strings to inflate, we
+                // still need to make this buffer detachable and full of nulls of the correct length
+                auto buffer_size = frame_.row_count() * (field_type == DataType::UTF_FIXED64 ? 4 : 1);
+                ChunkedBuffer new_buffer(buffer_size, AllocationType::DETACHABLE);
+                memset(new_buffer.data(), 0, buffer_size);
+                auto& prev_buffer = column.buffer();
+                swap(prev_buffer, new_buffer);
+            } else {
+                NullValueReducer null_reducer{
+                        column,
+                        context_,
+                        frame_,
+                        shared_data_,
+                        handler_data_,
+                        output_format_for_column,
+                        default_value,
+                        read_options_
+                };
+                null_reducer.finalize();
+            }
+        } else if (column_data != slice_map_->columns_.end()) {
+            if (dynamic_schema) {
+                NullValueReducer null_reducer{
+                        column,
+                        context_,
+                        frame_,
+                        shared_data_,
+                        handler_data_,
+                        output_format_for_column,
+                        default_value,
+                        read_options_
+                };
+                for (const auto& row : column_data->second) {
                     PipelineContextRow context_row{context_, row.second.context_index_};
                     null_reducer.reduce(context_row);
                 }
                 null_reducer.finalize();
             }
             if (is_sequence_type(field_type)) {
-                auto string_reducer = get_string_reducer(column, context_, frame_, frame_field, *slice_map_, unique_string_map_, py_nan_, lock_, do_lock_);
-                for (const auto &row : column_data->second) {
-                    PipelineContextRow context_row{context_, row.second.context_index_};
-                    if(context_row.slice_and_key().slice().row_range.diff() > 0)
-                        string_reducer->reduce(context_row, row.second.column_index_);
+                if (is_fixed_string_type(field_type)) {
+                    auto string_reducer = get_fixed_string_reducer(column, context_, frame_, frame_field, *slice_map_);
+                    for (const auto& row : column_data->second) {
+                        PipelineContextRow context_row{context_, row.second.context_index_};
+                        if (context_row.slice_and_key().slice().row_range.diff() > 0)
+                            string_reducer->reduce(context_row, row.second.column_index_);
+                    }
+                    string_reducer->finalize();
                 }
-                string_reducer->finalize();
+
+                column.set_inflated(frame_.row_count());
             }
+        } else if (!dynamic_schema && column_data == slice_map_->columns_.end() &&
+                   is_sequence_type(column.type().data_type())) {
+            internal::raise<ErrorCode::E_ASSERTION_FAILURE>(
+                    "Column with index {} is not in static schema slice map.", column_index_
+            );
         }
         return folly::Unit{};
     }
 };
 
-void reduce_and_fix_columns(
-        std::shared_ptr<PipelineContext> &context,
-        SegmentInMemory &frame,
-        const ReadOptions& read_options
+void reduce_and_fix_columns_sync(
+        std::shared_ptr<PipelineContext>& context, SegmentInMemory& frame, const ReadOptions& read_options,
+        std::shared_ptr<std::any> handler_data
+) {
+    ARCTICDB_SAMPLE_DEFAULT(ReduceAndFixStringCol)
+    ARCTICDB_DEBUG(log::version(), "Reduce and fix columns (sync)");
+    if (frame.empty())
+        return;
+
+    auto slice_map = std::make_shared<FrameSliceMap>(context, read_options.dynamic_schema().value_or(false));
+
+    DecodePathData shared_data;
+    for (size_t idx = 0; idx < frame.descriptor().fields().size(); ++idx) {
+        const auto& frame_field = frame.field(idx);
+        if (read_options.dynamic_schema().value_or(false) ||
+            (slice_map->columns_.contains(frame_field.name()) && is_sequence_type(frame_field.type().data_type()))) {
+            ReduceColumnTask(frame, idx, slice_map, context, shared_data, handler_data, read_options)();
+        }
+    }
+}
+
+folly::Future<folly::Unit> reduce_and_fix_columns(
+        std::shared_ptr<PipelineContext>& context, SegmentInMemory& frame, const ReadOptions& read_options,
+        std::shared_ptr<std::any> handler_data
 ) {
     ARCTICDB_SAMPLE_DEFAULT(ReduceAndFixStringCol)
     ARCTICDB_DEBUG(log::version(), "Reduce and fix columns");
-    if(frame.empty())
-        return;
+    if (frame.empty())
+        return folly::Unit{};
 
-    bool dynamic_schema = opt_false(read_options.dynamic_schema_);
-    auto slice_map = std::make_shared<FrameSliceMap>(context, dynamic_schema);
-    auto spinlock = std::make_shared<LockType>();
-    std::shared_ptr<UniqueStringMapType> unique_string_map;
-    std::shared_ptr<PyObject> py_nan;
+    auto slice_map = std::make_shared<FrameSliceMap>(context, read_options.dynamic_schema().value_or(false));
 
-    if (opt_false(read_options.optimise_string_memory_)) {
-        ARCTICDB_DEBUG(log::version(), "Optimising dynamic string memory consumption");
-        unique_string_map = std::make_shared<UniqueStringMapType>();
-        py_nan = std::shared_ptr<PyObject>(create_py_nan(spinlock),[lock=spinlock](PyObject* py_obj) {
-            lock->lock();
-            Py_DECREF(py_obj);
-            lock->unlock(); });
-    } else {
-        ARCTICDB_DEBUG(log::version(), "Not optimising dynamic string memory consumption");
-    }
-
-    constexpr bool parallel_strings = false;
-    if(parallel_strings) {
-        std::vector<folly::Future<folly::Unit>> jobs;
-        const auto batch_size = ConfigsMap::instance()->get_int("StringAllocation.BatchSize", 50);
-        for (size_t c = 0; c < static_cast<size_t>(frame.descriptor().fields().size()); ++c) {
-            jobs.emplace_back(async::submit_cpu_task(ReduceColumnTask(frame, c, slice_map, context, unique_string_map, py_nan, spinlock, dynamic_schema, true)));
-            if(jobs.size() == static_cast<size_t>(batch_size)) {
-                folly::collect(jobs).get();
-                jobs.clear();
-            }
-        }
-
-        if(!jobs.empty())
-            folly::collect(jobs).get();
-    } else {
-        for (size_t c = 0; c < static_cast<size_t>(frame.descriptor().fields().size()); ++c) {
-            ReduceColumnTask(frame, c, slice_map, context, unique_string_map, py_nan, spinlock, dynamic_schema, false)();
+    // This logic mimics that in ReduceColumnTask operator() to identify whether the task will actually do any work
+    // This is to avoid scheduling work that is a no-op
+    std::vector<size_t> fields_to_reduce;
+    for (size_t idx = 0; idx < frame.descriptor().fields().size(); ++idx) {
+        const auto& frame_field = frame.field(idx);
+        if (read_options.dynamic_schema().value_or(false) ||
+            (slice_map->columns_.contains(frame_field.name()) && is_sequence_type(frame_field.type().data_type()))) {
+            fields_to_reduce.emplace_back(idx);
         }
     }
 
-    if (unique_string_map) {
-        ARCTICDB_DEBUG(log::version(), "Found {} unique dynamic strings in reduce_and_fix_columns", unique_string_map->size());
-    }
+    DecodePathData shared_data;
+    static const auto batch_size = ConfigsMap::instance()->get_int("ReduceColumns.BatchSize", 100);
+    return folly::collect(folly::window(
+                                  std::move(fields_to_reduce),
+                                  [context, frame, slice_map, shared_data, read_options, handler_data](size_t field
+                                  ) mutable {
+                                      return async::submit_cpu_task(ReduceColumnTask(
+                                              frame, field, slice_map, context, shared_data, handler_data, read_options
+                                      ));
+                                  },
+                                  batch_size
+                          ))
+            .via(&async::io_executor())
+            .unit();
 }
 
-folly::Future<std::vector<VariantKey>> fetch_data(
-    const SegmentInMemory& frame,
-    const std::shared_ptr<PipelineContext> &context,
-    const std::shared_ptr<stream::StreamSource>& ssource,
-    bool dynamic_schema
-    ) {
+folly::Future<SegmentInMemory> fetch_data(
+        SegmentInMemory&& frame, const std::shared_ptr<PipelineContext>& context,
+        const std::shared_ptr<stream::StreamSource>& ssource, const ReadQuery& read_query,
+        const ReadOptions& read_options, DecodePathData shared_data, std::shared_ptr<std::any> handler_data
+) {
     ARCTICDB_SAMPLE_DEFAULT(FetchSlices)
     if (frame.empty())
-        return folly::Future<std::vector<VariantKey>>(std::vector<VariantKey>{});
+        return frame;
 
-    std::vector<VariantKey> keys;
-    keys.reserve(context->slice_and_keys_.size());
-    std::vector<stream::StreamSource::ReadContinuation> continuations;
-    continuations.reserve(keys.capacity());
+    std::vector<std::pair<VariantKey, stream::StreamSource::ReadContinuation>> keys_and_continuations;
+    keys_and_continuations.reserve(context->slice_and_keys_.size());
     context->ensure_vectors();
     {
         ARCTICDB_SUBSAMPLE_DEFAULT(QueueReadContinuations)
-        for ( auto& row : *context) {
-            keys.emplace_back(row.slice_and_key().key());
-            continuations.emplace_back([
-                row = row,
-                frame = frame,
-                dynamic_schema=dynamic_schema](auto &&ks) mutable {
-                auto key_seg = std::forward<storage::KeySegmentPair>(ks);
-                if(dynamic_schema)
-                    decode_into_frame_dynamic(frame, row, std::move(key_seg.segment()));
-                else
-                    decode_into_frame_static(frame, row, std::move(key_seg.segment()));
+        const auto dynamic_schema = read_options.dynamic_schema().value_or(false);
+        for (auto& row : *context) {
+            keys_and_continuations.emplace_back(
+                    row.slice_and_key().key(),
+                    [row = row,
+                     frame = frame,
+                     dynamic_schema = dynamic_schema,
+                     shared_data,
+                     handler_data,
+                     read_query,
+                     read_options](auto&& ks) mutable {
+                        auto key_seg = std::forward<storage::KeySegmentPair>(ks);
+                        if (dynamic_schema) {
+                            decode_into_frame_dynamic(
+                                    frame, row, key_seg, shared_data, *handler_data, read_query, read_options
+                            );
+                        } else {
+                            decode_into_frame_static(
+                                    frame, row, key_seg, shared_data, *handler_data, read_query, read_options
+                            );
+                        }
 
-                return std::get<AtomKey>(key_seg.variant_key());
-            });
+                        return key_seg.variant_key();
+                    }
+            );
         }
     }
     ARCTICDB_SUBSAMPLE_DEFAULT(DoBatchReadCompressed)
-    return ssource->batch_read_compressed(std::move(keys), std::move(continuations), BatchReadArgs{});
+    return folly::collect(ssource->batch_read_compressed(std::move(keys_and_continuations), BatchReadArgs{}))
+            .via(&async::io_executor())
+            .thenValue([frame](auto&&) { return frame; });
 }
 
-} // namespace read
+} // namespace arcticdb::pipelines

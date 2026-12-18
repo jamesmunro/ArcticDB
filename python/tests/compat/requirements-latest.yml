@@ -1,0 +1,11 @@
+name: arcticdb
+channels:
+  - conda-forge
+dependencies:
+  - arcticdb
+  - numpy
+  - pyarrow
+  - protobuf
+  - pytest
+  - pandas<3
+  - pytz

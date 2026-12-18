@@ -1,25 +1,16 @@
-/* Copyright 2023 Man Group Operations Limited
+/* Copyright 2026 Man Group Operations Limited
  *
  * Use of this software is governed by the Business Source License 1.1 included in the file licenses/BSL.txt.
  *
- * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software will be governed by the Apache License, version 2.0.
+ * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software
+ * will be governed by the Apache License, version 2.0.
  */
 
 #pragma once
 
 #include <arcticdb/entity/types.hpp>
-#include <arcticdb/util/cursor.hpp>
-#include <arcticdb/column_store/column.hpp>
-#include <arcticdb/util/preconditions.hpp>
-#include <arcticdb/column_store/string_pool.hpp>
-#include <arcticdb/entity/performance_tracing.hpp>
-#include <arcticdb/util/magic_num.hpp>
 #include <arcticdb/util/constructors.hpp>
 #include <arcticdb/column_store/memory_segment_impl.hpp>
-
-#include <google/protobuf/message.h>
-#include <google/protobuf/any.h>
-#include <google/protobuf/any.pb.h>
 
 namespace arcticdb {
 
@@ -28,363 +19,268 @@ namespace arcticdb {
  * columns for a row as Arctic tiles across both the rows and the columns.
  */
 class SegmentInMemory {
-public:
+  public:
     using value_type = SegmentInMemoryImpl::Row;
     using Row = SegmentInMemoryImpl::Row;
     using iterator = SegmentInMemoryImpl::iterator;
     using const_iterator = SegmentInMemoryImpl::const_iterator;
+    using BlockConfigPerColumn = SegmentInMemoryImpl::BlockConfigPerColumn;
 
-    SegmentInMemory() :
-            impl_(std::make_shared<SegmentInMemoryImpl>()) {
-    }
+    SegmentInMemory();
 
-    explicit SegmentInMemory(
-        const StreamDescriptor &tsd,
-        size_t expected_column_size = 0,
-        bool presize = false,
-        bool allow_sparse = false) :
-            impl_(std::make_shared<SegmentInMemoryImpl>(tsd, expected_column_size, presize, allow_sparse)){
-    }
+    explicit SegmentInMemory(Sparsity allow_sparse);
 
     explicit SegmentInMemory(
-        const StreamDescriptor&& tsd,
-        size_t expected_column_size = 0,
-        bool presize = false,
-        bool allow_sparse = false) :
-        impl_(std::make_shared<SegmentInMemoryImpl>(std::move(tsd), expected_column_size, presize, allow_sparse)){
-    }
+            const StreamDescriptor& tsd, size_t expected_column_size = 0,
+            AllocationType allocation_type = AllocationType::DYNAMIC, Sparsity allow_sparse = Sparsity::NOT_PERMITTED,
+            const std::optional<BlockConfigPerColumn>& block_config_per_column = std::nullopt
+    );
 
-    friend void swap(SegmentInMemory& left, SegmentInMemory& right) {
-        std::swap(left.impl_, right.impl_);
-    }
+    explicit SegmentInMemory(
+            StreamDescriptor&& tsd, size_t expected_column_size = 0,
+            AllocationType allocation_type = AllocationType::DYNAMIC, Sparsity allow_sparse = Sparsity::NOT_PERMITTED,
+            const std::optional<BlockConfigPerColumn>& block_config_per_column = std::nullopt
+    );
+
+    friend void swap(SegmentInMemory& left, SegmentInMemory& right) noexcept;
 
     ARCTICDB_MOVE_COPY_DEFAULT(SegmentInMemory)
 
-    auto begin() { return impl_->begin(); }
+    [[nodiscard]] iterator begin();
 
-    auto end() { return impl_->end(); }
+    [[nodiscard]] iterator end();
 
-    auto begin() const { return impl_->begin(); }
+    [[nodiscard]] const_iterator begin() const;
 
-    auto end() const { return impl_->end(); }
+    [[nodiscard]] const_iterator end() const;
 
-    void push_back(const Row& row) {
-        impl_->push_back(row);
-    }
+    void push_back(const Row& row);
 
-    auto column_descriptor(size_t col) const {
-        return impl_->column_descriptor(col);
-    }
+    [[nodiscard]] const Field& column_descriptor(size_t col) const;
 
-    void end_row() const {
-        impl_->end_row();
-    }
+    void end_row() const;
 
-    template<class T, std::enable_if_t<std::is_integral_v<T> || std::is_floating_point_v<T>, int> = 0>
-    void set_scalar(position_t idx, T val) {
+    template<typename T>
+    requires std::integral<T> || std::floating_point<T>
+    void set_scalar(size_t idx, T val) {
         impl_->set_scalar(idx, val);
     }
 
-    template<class T, std::enable_if_t<std::is_same_v<std::decay_t<T>, std::string>, int> = 0>
-    void set_scalar(position_t idx, T val) {
+    template<typename T>
+    requires std::same_as<std::decay_t<T>, std::string>
+    void set_scalar(size_t idx, const T& val) {
         impl_->set_string(idx, val);
     }
 
-    friend bool operator==(const SegmentInMemory& left, const SegmentInMemory& right) {
-        return *left.impl_ == *right.impl_;
-    }
+    friend bool operator==(const SegmentInMemory& left, const SegmentInMemory& right);
 
-    const auto& fields() const {
-        return impl_->fields();
-    }
+    [[nodiscard]] const FieldCollection& fields() const;
 
-    const auto& field(size_t index) const {
-        return impl_->field(index);
-    }
+    [[nodiscard]] const Field& field(size_t index) const;
 
-    std::optional<std::size_t> column_index(std::string_view name) const {
-        return impl_->column_index(name);
-    }
+    [[nodiscard]] std::optional<std::size_t> column_index(std::string_view name) const;
 
-    void init_column_map() const  {
-        impl_->init_column_map();
-    }
+    [[nodiscard]] std::optional<std::size_t> column_index_with_name_demangling(std::string_view name) const;
 
-    template<class T, template<class> class Tensor, std::enable_if_t<
-            std::is_integral_v<T> || std::is_floating_point_v<T>,
-            int> = 0>
-    void set_array(position_t pos, Tensor<T> &val) {
+    [[nodiscard]] const TimeseriesDescriptor& index_descriptor() const;
+
+    TimeseriesDescriptor& mutable_index_descriptor();
+
+    [[nodiscard]] bool has_index_descriptor() const;
+
+    void init_column_map() const;
+
+    template<class T, template<class> class Tensor>
+    requires std::integral<T> || std::floating_point<T>
+    void set_array(size_t pos, Tensor<T>& val) {
         impl_->set_array(pos, val);
     }
 
-    template<class T, std::enable_if_t<
-        std::is_integral_v<T> || std::is_floating_point_v<T>,
-        int> = 0>
-    void set_array(position_t pos, py::array_t<T>& val) {
+    template<class T>
+    requires std::integral<T> || std::floating_point<T>
+    void set_array(size_t pos, py::array_t<T>& val) {
         impl_->set_array(pos, val);
     }
 
-    void set_string(position_t pos, std::string_view str) {
-        impl_->set_string(pos, str);
-    }
+    void set_string(size_t pos, std::string_view str);
 
-    void set_string_at(position_t col, position_t row, const char* str, size_t size) {
-        impl_->set_string_at(col, row, str, size);
-    }
+    void set_string_at(size_t col, position_t row, const char* str, size_t size);
 
-    void set_no_string_at(position_t col, position_t row, OffsetString::offset_t placeholder) {
-        impl_->set_no_string_at(col, row, placeholder);
-    }
+    void set_string_array(size_t idx, size_t string_size, size_t num_strings, char* data);
 
-    void set_string_array(position_t idx, size_t string_size, size_t num_strings, char *data) {
-        impl_->set_string_array(idx, string_size, num_strings, data);
-    }
+    void set_string_list(size_t idx, const std::vector<std::string>& input);
 
-    void set_string_list(position_t idx, const std::vector<std::string> &input) {
-        impl_->set_string_list(idx, input);
-    }
+    void set_value(size_t idx, const SegmentInMemoryImpl::Location& loc);
 
-    void set_value(position_t idx, const SegmentInMemoryImpl::Location& loc) {
-        impl_->set_value(idx, loc);
-    }
+    // pybind11 can't resolve const and non-const version of column()
+    Column& column_ref(size_t idx);
 
-    //pybind11 can't resolve const and non-const version of column()
-    Column &column_ref(position_t idx) {
-        return impl_->column_ref(idx);
-    }
+    Column& column(size_t idx);
 
-    Column &column(position_t idx) {
-        return impl_->column(idx);
-    }
+    [[nodiscard]] const Column& column(size_t idx) const;
 
-    const Column &column(position_t idx) const {
-        return impl_->column(idx);
-    }
+    std::vector<std::shared_ptr<Column>>& columns();
 
-    std::vector<std::shared_ptr<Column>>& columns() {
-        return impl_->columns();
-    }
+    [[nodiscard]] const std::vector<std::shared_ptr<Column>>& columns() const;
 
-    const std::vector<std::shared_ptr<Column>>& columns() const {
-        return impl_->columns();
-    }
+    size_t add_column(const Field& field, size_t num_rows, AllocationType presize);
 
-    position_t add_column(const FieldDescriptor::Proto &field, size_t num_rows, bool presize) {
-        return impl_->add_column(field, num_rows, presize);
-    }
+    size_t add_column(const Field& field, const std::shared_ptr<Column>& column);
 
-    position_t add_column(const FieldDescriptor::Proto &field, const std::shared_ptr<Column>& column) {
-        return impl_->add_column(field, column);
-    }
+    size_t add_column(FieldRef field_ref, const std::shared_ptr<Column>& column);
 
-    size_t num_blocks() const {
-        return impl_->num_blocks();
-    }
+    size_t add_column(std::string_view name, const std::shared_ptr<Column>& column);
 
-    void append(const SegmentInMemory& other) {
-        impl_->append(*other.impl_);
-    }
+    size_t add_column(FieldRef field_ref, size_t num_rows, AllocationType presize);
 
-    util::BitSet get_duplicates_bitset(SegmentInMemory& other) {
-        return impl_->get_duplicates_bitset(*other.impl_);
-    }
+    size_t add_column(const Field& field, Column&& column);
 
-    void drop_column(position_t column) {
-        impl_->drop_column(column);
-    }
+    [[nodiscard]] size_t num_blocks() const;
+
+    void append(const SegmentInMemory& other);
+
+    void concatenate(SegmentInMemory&& other, bool unique_column_names = true);
+
+    void drop_column(std::string_view name);
 
     template<typename T>
-    std::optional<T> scalar_at(position_t row, position_t col) const {
+    std::optional<T> scalar_at(position_t row, size_t col) const {
         return impl_->scalar_at<T>(row, col);
     }
 
     template<typename T>
-    std::optional<TensorType<T>> tensor_at(position_t row, position_t col) const {
+    std::optional<TensorType<T>> tensor_at(position_t row, size_t col) const {
         return impl_->tensor_at<T>(row, col);
     }
 
-    std::optional<std::string_view> string_at(position_t row, position_t col) const {
-        return impl_->string_at(row, col);
+    [[nodiscard]] std::optional<std::string_view> string_at(position_t row, size_t col) const;
+
+    std::optional<Column::StringArrayData> string_array_at(position_t row, size_t col);
+
+    void set_timeseries_descriptor(const TimeseriesDescriptor& tsd);
+
+    void reset_timeseries_descriptor();
+
+    void calculate_statistics();
+
+    [[nodiscard]] size_t num_columns() const;
+
+    [[nodiscard]] size_t row_count() const;
+
+    void unsparsify();
+
+    [[nodiscard]] bool has_user_metadata() const;
+
+    [[nodiscard]] const arcticdb::proto::descriptors::UserDefinedMetadata& user_metadata() const;
+
+    void sparsify();
+
+    template<class T>
+    requires std::integral<T> || std::floating_point<T>
+    void set_dense_block(size_t idx, T* val, size_t size, CopyMode copy_mode = CopyMode::IF_NEEDED) {
+        impl_->set_dense_block(idx, val, size, copy_mode);
     }
 
-    std::optional<Column::StringArrayData> string_array_at(position_t row, position_t col) {
-        return impl_->string_array_at(row, col);
-    }
-
-    size_t num_columns() const { return impl_->num_columns(); }
-
-    size_t num_fields() const { return impl_->num_fields(); }
-
-    size_t row_count() const { return impl_->row_count(); }
-
-    void unsparsify() {
-        impl_->unsparsify();
-    }
-
-    void sparsify() {
-        impl_->sparsify();
-    }
-
-    template<class T, std::enable_if_t<std::is_integral_v<T> || std::is_floating_point_v<T>, int> = 0>
-    void set_external_block(position_t idx, T *val, size_t size) {
-        impl_->set_external_block(idx, val, size);
-    }
-
-    template<class T, std::enable_if_t<std::is_integral_v<T> || std::is_floating_point_v<T>, int> = 0>
-    void set_sparse_block(position_t idx, T *val, size_t rows_to_write) {
+    template<class T>
+    requires std::integral<T> || std::floating_point<T>
+    void set_sparse_block(size_t idx, T* val, size_t rows_to_write) {
         impl_->set_sparse_block(idx, val, rows_to_write);
     }
 
-    void set_offset(ssize_t offset) {
-        impl_->set_offset(offset);
-    }
+    void set_sparse_block(size_t idx, ChunkedBuffer&& buffer, Buffer&& shapes, util::BitSet&& bitset);
 
-    ssize_t offset() const {
-        return impl_->offset();
-    }
+    void set_sparse_block(size_t idx, ChunkedBuffer&& buffer, util::BitSet&& bitset);
 
-    void clear() {
-        impl_->clear();
-    }
+    void set_offset(ssize_t offset);
 
-    void end_block_write(size_t size) {
-        impl_->end_block_write(size);
-    }
+    [[nodiscard]] ssize_t offset() const;
 
-    size_t string_pool_size() const { return impl_->string_pool_size(); }
+    void clear();
 
-    bool has_string_pool() const { return impl_->has_string_pool(); }
+    void end_block_write(ssize_t size);
 
-    static FieldDescriptor string_pool_descriptor() {
-        return SegmentInMemoryImpl::string_pool_descriptor();
-    }
+    [[nodiscard]] size_t string_pool_size() const;
 
-    ColumnData string_pool_data() const {
-        return impl_->string_pool_data();
-    }
+    [[nodiscard]] bool has_string_pool() const;
 
-    ColumnData column_data(size_t col) const {
-        return impl_->column_data(col);
-    }
+    [[nodiscard]] ColumnData string_pool_data() const;
 
-    const StreamDescriptor &descriptor() const {
-        return impl_->descriptor();
-    }
+    [[nodiscard]] ColumnData column_data(size_t col) const;
 
-    StreamDescriptor &descriptor() {
-        return impl_->descriptor();
-    }
+    [[nodiscard]] const StreamDescriptor& descriptor() const;
 
-    const std::shared_ptr<StreamDescriptor>& descriptor_ptr() const {
-        return impl_->descriptor_ptr();
-    }
-    StringPool &string_pool() {
-        return impl_->string_pool();
-    }
+    StreamDescriptor& descriptor();
 
-    void string_pool_assign(const SegmentInMemory& other) {
-        impl_->string_pool_assign(*other.impl_);
-    }
+    [[nodiscard]] const std::shared_ptr<StreamDescriptor>& descriptor_ptr() const;
 
-    const StringPool &const_string_pool() const {
-        return impl_->string_pool();
-    }
+    void attach_descriptor(std::shared_ptr<StreamDescriptor> desc);
 
-    const std::shared_ptr<StringPool>& string_pool_ptr() const {
-        return impl_->string_pool_ptr();
-    }
+    StringPool& string_pool();
 
-    void set_metadata(google::protobuf::Any &&meta) {
-        impl_->set_metadata(std::move(meta));
-    }
+    [[nodiscard]] const StringPool& const_string_pool() const;
 
-    void override_metadata(google::protobuf::Any &&meta) {
-        impl_->override_metadata(std::move(meta));
-    }
+    [[nodiscard]] const std::shared_ptr<StringPool>& string_pool_ptr() const;
 
-    ssize_t get_row_id() {
-        return impl_->get_row_id();
-    }
+    void reset_metadata();
 
-    void set_row_id(ssize_t rid) {
-        impl_->set_row_id(rid);
-    }
+    void set_metadata(google::protobuf::Any&& meta);
 
-    void set_row_data(ssize_t rid) {
-        impl_->set_row_data(rid);
-    }
+    bool has_metadata();
 
-    const google::protobuf::Any *metadata() const {
-        return impl_->metadata();
-    }
+    void set_row_id(ssize_t rid);
 
-    bool is_index_sorted() const {
-        return impl_->is_index_sorted();
-    }
+    void set_row_data(ssize_t rid);
 
-    void sort(const std::string& column) {
-        impl_->sort(column);
-    }
+    [[nodiscard]] const google::protobuf::Any* metadata() const;
 
-    void sort(position_t column) {
-        impl_->sort(column);
-    }
+    [[nodiscard]] bool is_index_sorted() const;
 
-    SegmentInMemory clone() {
-        return SegmentInMemory(std::make_shared<SegmentInMemoryImpl>(impl_->clone()));
-    }
+    void sort(const std::string& column);
 
-    void set_string_pool(const std::shared_ptr<StringPool>& string_pool) {
-        impl_->set_string_pool(string_pool);
-    }
+    void sort(const std::vector<std::string>& columns);
 
-    SegmentInMemory filter(const util::BitSet& filter_bitset,
-                           bool filter_down_stringpool=false,
-                           bool validate=false) const{
-        return SegmentInMemory(impl_->filter(filter_bitset, filter_down_stringpool, validate));
-    }
+    void sort(const std::vector<position_t>& columns);
 
-    bool empty() const {
-        return is_null() || impl_->empty();
-    }
+    void sort(size_t column);
 
-    bool is_null() const {
-        return !static_cast<bool>(impl_);
-    }
+    [[nodiscard]] SegmentInMemory clone() const;
 
-    size_t num_bytes() const {
-        return impl_->num_bytes();
-    }
+    void mark_from_disk();
 
-    bool compacted() const  {
-        return impl_->compacted();
-    }
+    void set_string_pool(const std::shared_ptr<StringPool>& string_pool);
 
-    void set_compacted(bool val) {
-        impl_->set_compacted(val);
-    }
+    SegmentInMemory filter(util::BitSet&& filter_bitset, bool filter_down_stringpool = false, bool validate = false)
+            const;
 
-    void change_schema(const StreamDescriptor& descriptor) {
-        return impl_->change_schema(descriptor);
-    }
+    /// @see SegmentInMemoryImpl::truncate
+    [[nodiscard]] SegmentInMemory truncate(size_t start_row, size_t end_row, bool reconstruct_string_pool) const;
 
-    SegmentInMemoryImpl* impl() {
-        return impl_.get();
-    }
+    [[nodiscard]] std::vector<SegmentInMemory> partition(
+            const std::vector<uint8_t>& row_to_segment, const std::vector<uint64_t>& segment_counts
+    ) const;
 
-    void check_magic() const {
-        impl_->check_magic();
-    }
+    [[nodiscard]] bool empty() const;
 
-    void compact_blocks() {
-        impl_->compact_blocks();
-    }
+    [[nodiscard]] bool is_null() const;
 
-    std::shared_ptr<Column> column_ptr(position_t idx) {
-        return impl_->column_ptr(idx);
-    }
+    [[nodiscard]] size_t num_bytes() const;
 
-    template <typename RowType>
+    [[nodiscard]] bool compacted() const;
+
+    void set_compacted(bool val);
+
+    void change_schema(const StreamDescriptor& descriptor);
+
+    SegmentInMemoryImpl* impl();
+
+    void check_magic() const;
+
+    // Not currently used but might be useful in the future
+    void compact_blocks();
+
+    std::shared_ptr<Column> column_ptr(size_t idx) const;
+
+    template<typename RowType>
     RowType make_row_ref(std::size_t row_id) {
         if constexpr (std::is_same_v<RowType, Row>) {
             return RowType(impl(), row_id);
@@ -393,29 +289,20 @@ public:
         }
     }
 
-    bool allow_sparse() const {
-        return impl_->allow_sparse();
-    }
+    [[nodiscard]] bool allow_sparse() const;
 
+    [[nodiscard]] bool is_sparse() const;
 
-    bool is_sparse() const {
-        return impl_->is_sparse();
-    }
+    [[nodiscard]] std::vector<SegmentInMemory> split(size_t rows, bool filter_down_stringpool = false) const;
 
-    [[nodiscard]] std::vector<SegmentInMemory> split(size_t rows) const {
-        std::vector<SegmentInMemory> output;
-        auto new_impls = impl_->split(rows);
-        for(const auto& impl : new_impls)
-            output.push_back(SegmentInMemory{impl});
+    void drop_empty_columns();
 
-        return output;
-    }
+    std::string_view string_at_offset(position_t offset_in_string_pool) const;
 
-private:
-    explicit SegmentInMemory(std::shared_ptr<SegmentInMemoryImpl> impl) :
-            impl_(std::move(impl)) {}
+  private:
+    explicit SegmentInMemory(std::shared_ptr<SegmentInMemoryImpl> impl) : impl_(std::move(impl)) {}
 
     std::shared_ptr<SegmentInMemoryImpl> impl_;
 };
 
-}
+} // namespace arcticdb

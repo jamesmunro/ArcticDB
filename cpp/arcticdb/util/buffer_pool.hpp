@@ -1,16 +1,15 @@
-/* Copyright 2023 Man Group Operations Limited
+/* Copyright 2026 Man Group Operations Limited
  *
  * Use of this software is governed by the Business Source License 1.1 included in the file licenses/BSL.txt.
  *
- * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software will be governed by the Apache License, version 2.0.
+ * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software
+ * will be governed by the Apache License, version 2.0.
  */
 
 #pragma once
 
 #include <arcticdb/util/buffer.hpp>
-
-#include <third_party/recycle/src/recycle/shared_pool.hpp>
-
+#include <recycle/shared_pool.hpp>
 
 namespace arcticdb {
 
@@ -26,7 +25,8 @@ class BufferPool {
     static void init();
 
     recycle::shared_pool<Buffer, lock_policy> pool_;
-public:
+
+  public:
     static std::shared_ptr<BufferPool> instance();
     static void destroy_instance();
 
@@ -37,10 +37,8 @@ public:
         ARCTICDB_DEBUG(log::version(), "Pool returning {}", uintptr_t(output.get()));
         return output;
     }
-    
-    void clear() {
-        pool_.free_unused();
-    }
+
+    void clear() { pool_.free_unused(); }
 };
 
- } //namespace arcticdb
+} // namespace arcticdb

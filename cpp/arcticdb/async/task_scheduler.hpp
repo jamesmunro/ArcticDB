@@ -1,132 +1,226 @@
-/* Copyright 2023 Man Group Operations Limited
+/* Copyright 2026 Man Group Operations Limited
  *
  * Use of this software is governed by the Business Source License 1.1 included in the file licenses/BSL.txt.
  *
- * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software will be governed by the Apache License, version 2.0.
+ * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software
+ * will be governed by the Apache License, version 2.0.
  */
 
 #pragma once
 
-#include <arcticdb/entity/atom_key.hpp>
-#include <arcticdb/entity/types.hpp>
-#include <arcticdb/util/hash.hpp>
-#include <arcticdb/util/exponential_backoff.hpp>
 #include <arcticdb/util/configs_map.hpp>
-#include <arcticdb/util/home_directory.hpp>
+#include <arcticdb/util/string_utils.hpp>
 #include <arcticdb/async/base_task.hpp>
 #include <arcticdb/entity/performance_tracing.hpp>
-
 #include <folly/executors/FutureExecutor.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <folly/executors/IOThreadPoolExecutor.h>
-
+#include <folly/executors/ThreadPoolExecutor.h>
+#include <folly/system/ThreadName.h>
+#include <fmt/format.h>
+#include <atomic>
 #include <thread>
 #include <algorithm>
 #include <filesystem>
 #include <string>
 #include <fstream>
-#include <fmt/format.h>
 #include <type_traits>
 
 namespace arcticdb::async {
 class TaskScheduler;
 
-struct TaskSchedulerPtrWrapper{
+struct TaskSchedulerPtrWrapper {
     TaskScheduler* ptr_;
 
     explicit TaskSchedulerPtrWrapper(TaskScheduler* ptr) : ptr_(ptr) {
         util::check(ptr != nullptr, "Null TaskScheduler ptr");
     }
 
-    TaskSchedulerPtrWrapper() : ptr_(nullptr) {
-    }
+    TaskSchedulerPtrWrapper() : ptr_(nullptr) {}
 
     ~TaskSchedulerPtrWrapper();
 
-    void reset(TaskScheduler* ptr) {
-        ptr_ = ptr;
-    }
+    void reset(TaskScheduler* ptr) { ptr_ = ptr; }
 
-    TaskScheduler* operator->() {
-        return ptr_;
-    }
+    TaskScheduler* operator->() const { return ptr_; }
 
-    TaskScheduler& operator*() {
-        return *ptr_;
-    }
+    TaskScheduler& operator*() const { return *ptr_; }
 };
 
-class InstrumentedNamedFactory : public folly::ThreadFactory{
-public:
-    explicit InstrumentedNamedFactory(folly::StringPiece prefix) : named_factory_(prefix){}
+// The IO pool never retires an idle thread, so once this is set the
+// process has ArcticDB threads for the rest of its life. Therefore this never moves from true to false.
+inline std::atomic<bool> io_pool_thread_started{false};
+
+class InstrumentedNamedFactory : public folly::ThreadFactory {
+  public:
+    explicit InstrumentedNamedFactory(folly::StringPiece prefix, std::atomic<bool>* started_flag = nullptr) :
+        named_factory_(prefix),
+        started_flag_(started_flag) {}
 
     std::thread newThread(folly::Func&& func) override {
-        return named_factory_.newThread(
-                [func = std::move(func)]() mutable {
-                ARCTICDB_SAMPLE_THREAD();
-              func();
-            });
-  }
+        std::lock_guard lock{mutex_};
+        if (started_flag_) {
+            started_flag_->store(true, std::memory_order_relaxed);
+        }
+        return named_factory_.newThread([func = std::move(func)]() mutable {
+            ARCTICDB_SAMPLE_THREAD();
+            func();
+        });
+    }
 
-private:
+    virtual const std::string& getNamePrefix() const override { return named_factory_.getNamePrefix(); }
+
+  private:
+    std::mutex mutex_;
     folly::NamedThreadFactory named_factory_;
+    std::atomic<bool>* started_flag_;
 };
 
-template <typename SchedulerType>
+inline std::string format_task_stats_line(
+        std::string_view pool, std::string_view thread, const folly::ThreadPoolExecutor::ProcessedTaskInfo& info
+) {
+    return fmt::format(
+            "task_stats pool={} thread={} task_id={} enqueue_ns={} wait_ns={} run_ns={} expired={} priority={}",
+            pool,
+            thread,
+            info.taskId,
+            std::chrono::duration_cast<std::chrono::nanoseconds>(info.enqueueTime.time_since_epoch()).count(),
+            info.waitTime.count(),
+            info.runTime.count(),
+            info.expired,
+            static_cast<int>(info.priority)
+    );
+}
+
+class TaskStatsLoggingObserver : public folly::ThreadPoolExecutor::TaskObserver {
+  public:
+    explicit TaskStatsLoggingObserver(std::string pool) : pool_(std::move(pool)) {}
+
+    void taskProcessed(const folly::ThreadPoolExecutor::ProcessedTaskInfo& info) noexcept override {
+        ARCTICDB_RUNTIME_DEBUG(
+                log::schedule(),
+                "{}",
+                format_task_stats_line(pool_, folly::getCurrentThreadName().value_or("unknown"), info)
+        );
+    }
+
+  private:
+    std::string pool_;
+};
+
+template<typename SchedulerType>
 struct SchedulerWrapper : public SchedulerType {
 
     using SchedulerType::SchedulerType;
 
-    void set_active_threads(size_t n) {
-        SchedulerType::activeThreads_.store(n);
-    }
+    void set_active_threads(size_t n) { SchedulerType::activeThreads_.store(n); }
 
-    void set_max_threads(size_t n) {
-        SchedulerType::maxThreads_.store(n);
-    }
+    void set_max_threads(size_t n) { SchedulerType::maxThreads_.store(n); }
 
     void set_thread_factory(std::shared_ptr<folly::ThreadFactory> factory) {
         SchedulerType::setThreadFactory(std::move(factory));
     }
 
-    void ensure_active_threads() {
-        SchedulerType::ensureActiveThreads();
+    void ensure_active_threads() { SchedulerType::ensureActiveThreads(); }
+
+    void stop_orphaned_threads() {
+#ifdef _WIN32
+        const auto to_remove_copy = SchedulerType::threadList_.get();
+        for (const auto& thread : to_remove_copy) {
+            const bool is_signaled = WaitForSingleObject(thread->handle.native_handle(), 5000) == WAIT_OBJECT_0;
+            if (is_signaled) {
+                SchedulerType::threadList_.remove(thread);
+            }
+        }
+#endif
     }
 };
 
-inline int64_t get_cgroup_value(const std::string& cgroup_file) {
-    const auto path = std::filesystem::path{fmt::format("/sys/fs/cgroup/{}",cgroup_file)};
-    if(std::filesystem::exists(path)){
+struct CGroupValues {
+    std::optional<double> cpu_quota = std::nullopt;
+    std::optional<double> cpu_period = std::nullopt;
+};
+
+inline std::optional<double> get_cgroup_value_v1(const std::string& cgroup_folder, const std::string& cgroup_file) {
+    if (const auto path = std::filesystem::path{fmt::format("{}/{}", cgroup_folder, cgroup_file)};
+        std::filesystem::exists(path)) {
         std::ifstream strm(path.string());
-        util::check(static_cast<bool>(strm), "Failed to open cgroups cpu file for read at path '{}': {}", path.string(), std::strerror(errno));
+        util::check(
+                static_cast<bool>(strm),
+                "Failed to open cgroups v1 cpu file for read at path '{}': {}",
+                path.string(),
+                std::strerror(errno)
+        );
         std::string str;
         std::getline(strm, str);
-        return std::stol(str);
+        return std::stod(str);
     }
-    return static_cast<int64_t>(-1);
+    return std::nullopt;
 }
 
-inline auto get_default_num_cpus() {
-    auto cpu_count = std::thread::hardware_concurrency() == 0 ? 16 : std::thread::hardware_concurrency();
-    #ifdef _WIN32
-        return static_cast<int64_t>(cpu_count);
-    #else
-        auto quota_count = 0;
-        auto limit_count = 0;
-        auto quota = get_cgroup_value("cpu/cpu.cfs_quota_us");
-        auto period = get_cgroup_value("cpu/cpu.cfs_period_us");
+inline CGroupValues get_cgroup_values_v1(const std::string& cgroup_folder) {
+    return CGroupValues{
+            get_cgroup_value_v1(cgroup_folder, "cpu/cpu.cfs_quota_us"),
+            get_cgroup_value_v1(cgroup_folder, "cpu/cpu.cfs_period_us")
+    };
+}
 
-        if (quota > -1 && period > 0) {
-            quota_count = ceil(static_cast<double>(quota) / static_cast<double>(period));
-        }
+// In cgroup v2, the /sys/fs/cgroup/cpu.max file is used and the format is $MAX $PERIOD
+// the default is max 100000
+inline CGroupValues get_cgroup_values_v2(const std::string& cgroup_folder) {
+    if (const auto path = std::filesystem::path{fmt::format("{}/cpu.max", cgroup_folder)};
+        std::filesystem::exists(path)) {
+        std::ifstream strm(path.string());
+        util::check(
+                static_cast<bool>(strm),
+                "Failed to open cgroups v2 cpu file for read at path '{}': {}",
+                path.string(),
+                std::strerror(errno)
+        );
+        std::string str;
+        std::getline(strm, str);
+        auto values = util::split_to_array<2>(str, ' ');
 
-        if (quota_count != 0) {
-            limit_count = quota_count;
-        } else {
-            limit_count = cpu_count;
-        }
-        return std::min(static_cast<int64_t>(cpu_count), static_cast<int64_t>(limit_count));
-    #endif
+        auto quota = std::string{values[0]};
+        auto period = std::string{values[1]};
+        if (quota == std::string("max"))
+            return CGroupValues{0, std::stod(period)};
+
+        return CGroupValues{std::stod(quota), std::stod(period)};
+    }
+
+    return CGroupValues{};
+}
+
+inline auto get_default_num_cpus([[maybe_unused]] const std::string& cgroup_folder) {
+    int64_t cpu_count = std::thread::hardware_concurrency() == 0 ? 16 : std::thread::hardware_concurrency();
+#ifdef _WIN32
+    return static_cast<int64_t>(cpu_count);
+#else
+    int64_t quota_count = 0UL;
+    auto cgroup_val = get_cgroup_values_v1(cgroup_folder);
+
+    // if cgroup v1 values are not found, try to get values from cgroup v2
+    if (!cgroup_val.cpu_quota.has_value() || !cgroup_val.cpu_period.has_value())
+        cgroup_val = get_cgroup_values_v2(cgroup_folder);
+
+    if ((cgroup_val.cpu_quota.has_value() && cgroup_val.cpu_period.has_value()) &&
+        (cgroup_val.cpu_quota.value() > -1 && cgroup_val.cpu_period.value() > 0))
+        quota_count = static_cast<int64_t>(ceil(cgroup_val.cpu_quota.value() / cgroup_val.cpu_period.value()));
+
+    int64_t limit_count = quota_count != 0 ? quota_count : cpu_count;
+    return std::min(cpu_count, limit_count);
+#endif
+}
+
+inline long get_default_cpu_count() {
+    return ConfigsMap::instance()->get_int(
+            "VersionStore.NumCPUThreads", arcticdb::async::get_default_num_cpus("/sys/fs/cgroup")
+    );
+}
+
+inline long get_default_io_count(long cpu_count = get_default_cpu_count()) {
+    return ConfigsMap::instance()->get_int("VersionStore.NumIOThreads", static_cast<int>(cpu_count * 1.5));
 }
 
 /*
@@ -138,34 +232,63 @@ inline auto get_default_num_cpus() {
  * 3/ Priority: How to assign priorities to task in order to treat the most pressing first.
  * 4/ Throttling: (similar to priority) how to absorb work spikes and apply memory backpressure
  */
-
 class TaskScheduler {
   public:
     using CPUSchedulerType = folly::FutureExecutor<folly::CPUThreadPoolExecutor>;
     using IOSchedulerType = folly::FutureExecutor<folly::IOThreadPoolExecutor>;
 
-     explicit TaskScheduler(const std::optional<size_t>& cpu_thread_count = std::nullopt, const std::optional<size_t>& io_thread_count = std::nullopt) :
-     cpu_thread_count_(cpu_thread_count ? cpu_thread_count.value() : ConfigsMap::instance()->get_int("VersionStore.NumCPUThreads", get_default_num_cpus())),
-        io_thread_count_(io_thread_count ? io_thread_count.value() : ConfigsMap::instance()->get_int("VersionStore.NumIOThreads", std::min(100, (int) (cpu_thread_count_ * 1.5)))),
-        cpu_exec_(cpu_thread_count_, std::make_shared<InstrumentedNamedFactory>("CPUPool")) ,
-        io_exec_(io_thread_count_,  std::make_shared<InstrumentedNamedFactory>("IOPool")),
-        created_(false){
-        ARCTICDB_RUNTIME_DEBUG(log::schedule(), "Task scheduler created with {:d} {:d}", cpu_thread_count_, io_thread_count_);
+    explicit TaskScheduler(
+            const std::optional<size_t>& cpu_thread_count = std::nullopt,
+            const std::optional<size_t>& io_thread_count = std::nullopt
+    ) :
+        cpu_thread_count_(cpu_thread_count ? *cpu_thread_count : get_default_cpu_count()),
+        io_thread_count_(io_thread_count ? *io_thread_count : get_default_io_count(cpu_thread_count_)),
+        cpu_exec_(cpu_thread_count_, std::make_shared<InstrumentedNamedFactory>("CPUPool")),
+        io_exec_(io_thread_count_, std::make_shared<InstrumentedNamedFactory>("IOPool", &io_pool_thread_started)) {
+        util::check(
+                cpu_thread_count_ > 0 && io_thread_count_ > 0,
+                "Zero IO or CPU threads: {} {}",
+                io_thread_count_,
+                cpu_thread_count_
+        );
+        ARCTICDB_RUNTIME_DEBUG(
+                log::schedule(), "Task scheduler created with {:d} {:d}", cpu_thread_count_, io_thread_count_
+        );
+        if (ConfigsMap::instance()->get_int("TaskScheduler.LogTaskStats", 0) != 0) {
+            cpu_exec_.addTaskObserver(std::make_unique<TaskStatsLoggingObserver>("CPU"));
+            io_exec_.addTaskObserver(std::make_unique<TaskStatsLoggingObserver>("IO"));
+            ARCTICDB_RUNTIME_DEBUG(log::schedule(), "Task stats logging enabled");
+        }
     }
 
-    ~TaskScheduler() = default;
-
     template<class Task>
-    auto submit_cpu_task(Task &&task) {
+    auto submit_cpu_task(Task&& t) {
+        auto task = std::forward<decltype(t)>(t);
         static_assert(std::is_base_of_v<BaseTask, std::decay_t<Task>>, "Only supports Task derived from BaseTask");
-        ARCTICDB_DEBUG(log::schedule(), "{} Submitting CPU task {}: {} of {}", uintptr_t(this), typeid(task).name(), cpu_exec_.getTaskQueueSize(), cpu_exec_.kDefaultMaxQueueSize);
+        ARCTICDB_DEBUG(
+                log::schedule(),
+                "{} Submitting CPU task {}: {} of {}",
+                uintptr_t(this),
+                typeid(task).name(),
+                cpu_exec_.getTaskQueueSize(),
+                cpu_exec_.kDefaultMaxQueueSize
+        );
+        std::lock_guard lock{cpu_mutex_};
         return cpu_exec_.addFuture(std::move(task));
     }
 
     template<class Task>
-    auto submit_io_task(Task &&task) {
+    auto submit_io_task(Task&& t) {
+        auto task = std::forward<decltype(t)>(t);
         static_assert(std::is_base_of_v<BaseTask, std::decay_t<Task>>, "Only support Tasks derived from BaseTask");
-        ARCTICDB_DEBUG(log::schedule(), "{} Submitting IO task {}: {}", uintptr_t(this), typeid(task).name(), io_exec_.getPendingTaskCount());
+        ARCTICDB_DEBUG(
+                log::schedule(),
+                "{} Submitting IO task {}: {}",
+                uintptr_t(this),
+                typeid(task).name(),
+                io_exec_.getPendingTaskCount()
+        );
+        std::lock_guard lock{io_mutex_};
         return io_exec_.addFuture(std::move(task));
     }
 
@@ -176,9 +299,9 @@ class TaskScheduler {
     static void init();
 
     static TaskScheduler* instance();
+    static bool is_initialized();
     static void reattach_instance();
-    static void destroy_instance();
-    static void stop_and_destroy();
+    static void stop_active_threads();
     static bool forked_;
     static bool is_forked();
     static void set_forked(bool);
@@ -191,8 +314,8 @@ class TaskScheduler {
 
     void stop() {
         ARCTICDB_DEBUG(log::schedule(), "Stopping task scheduler");
-        cpu_exec_.stop();
         io_exec_.stop();
+        cpu_exec_.stop();
     }
 
     void set_active_threads(size_t n) {
@@ -208,82 +331,61 @@ class TaskScheduler {
     }
 
     SchedulerWrapper<CPUSchedulerType>& cpu_exec() {
-        ARCTICDB_DEBUG(log::schedule(), "Getting CPU executor: {}", cpu_exec_.getTaskQueueSize());
+        ARCTICDB_TRACE(log::schedule(), "Getting CPU executor: {}", cpu_exec_.getTaskQueueSize());
         return cpu_exec_;
     }
 
     SchedulerWrapper<IOSchedulerType>& io_exec() {
-        ARCTICDB_DEBUG(log::schedule(), "Getting IO executor: {}", io_exec_.getPendingTaskCount());
+        ARCTICDB_TRACE(log::schedule(), "Getting IO executor: {}", io_exec_.getPendingTaskCount());
         return io_exec_;
     }
 
     void re_init() {
-        ARCTICDB_RUNTIME_DEBUG(log::schedule(), "Reinitializing task scheduler: {} {}", cpu_thread_count_, io_thread_count_);
+        ARCTICDB_RUNTIME_DEBUG(
+                log::schedule(), "Reinitializing task scheduler: {} {}", cpu_thread_count_, io_thread_count_
+        );
         ARCTICDB_RUNTIME_DEBUG(log::schedule(), "IO exec num threads: {}", io_exec_.numActiveThreads());
         ARCTICDB_RUNTIME_DEBUG(log::schedule(), "CPU exec num threads: {}", cpu_exec_.numActiveThreads());
         set_active_threads(0);
         set_max_threads(0);
-        io_exec_.set_thread_factory(std::make_shared<InstrumentedNamedFactory>("IOPool"));
+        io_exec_.set_thread_factory(std::make_shared<InstrumentedNamedFactory>("IOPool", &io_pool_thread_started));
         cpu_exec_.set_thread_factory(std::make_shared<InstrumentedNamedFactory>("CPUPool"));
         io_exec_.setNumThreads(io_thread_count_);
         cpu_exec_.setNumThreads(cpu_thread_count_);
     }
 
-private:
+    size_t cpu_thread_count() const { return cpu_thread_count_; }
+
+    size_t io_thread_count() const { return io_thread_count_; }
+
+    void stop_orphaned_threads() {
+        io_exec_.stop_orphaned_threads();
+        cpu_exec_.stop_orphaned_threads();
+    }
+
+  private:
     size_t cpu_thread_count_;
     size_t io_thread_count_;
     SchedulerWrapper<CPUSchedulerType> cpu_exec_;
     SchedulerWrapper<IOSchedulerType> io_exec_;
-    bool created_;
+    std::mutex cpu_mutex_;
+    std::mutex io_mutex_;
 };
 
+inline auto& cpu_executor() { return TaskScheduler::instance()->cpu_exec(); }
 
-inline auto& cpu_executor() {
-    return TaskScheduler::instance()->cpu_exec();
+inline auto& io_executor() { return TaskScheduler::instance()->io_exec(); }
+
+template<typename Task>
+auto submit_cpu_task(Task&& task) {
+    return TaskScheduler::instance()->submit_cpu_task(std::forward<decltype(task)>(task));
 }
 
-inline auto& io_executor() {
-    return TaskScheduler::instance()->io_exec();
-}
-
-template <typename Task>
-inline auto submit_cpu_task(Task&& task) {
-    return TaskScheduler::instance()->submit_cpu_task(std::move(task));
-}
-
-
-template <typename Task>
-inline auto submit_io_task(Task&& task) {
-    return TaskScheduler::instance()->submit_io_task(std::move(task));
-}
-
-template <typename Inputs, typename TaskSubmitter, typename ResultHandler>
-inline void submit_tasks_for_range(const Inputs& inputs, TaskSubmitter submitter, ResultHandler result_handler) {
-    using TaskReturn = decltype(submitter(std::declval<std::add_const_t<std::add_lvalue_reference_t<typename Inputs::value_type>>>()));
-
-    std::vector<TaskReturn> futs;
-    futs.reserve(inputs.size());
-    try {
-        for (const auto& input : inputs) {
-            futs.emplace_back(submitter(input));
-        }
-    } catch(...) { // Clean up the Futures that have already been submitted
-        folly::collectAll(futs).wait();
-        throw;
-    }
-
-    auto fut_itr = futs.begin();
-    try {
-        for(auto input_itr = inputs.cbegin(); input_itr != inputs.cend(); ++input_itr, ++fut_itr) {
-            auto&& resolved = std::move(*fut_itr).get();
-            result_handler(*input_itr, std::move(resolved));
-        }
-    } catch(...) {
-        folly::collectAll(fut_itr, futs.end()).wait();
-        throw;
-    }
+template<typename Task>
+auto submit_io_task(Task&& task) {
+    return TaskScheduler::instance()->submit_io_task(std::forward<decltype(task)>(task));
 }
 
 void print_scheduler_stats();
 
-}
+} // namespace arcticdb::async

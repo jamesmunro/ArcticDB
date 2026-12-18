@@ -1,173 +1,356 @@
-/* Copyright 2023 Man Group Operations Limited
+/* Copyright 2026 Man Group Operations Limited
  *
  * Use of this software is governed by the Business Source License 1.1 included in the file licenses/BSL.txt.
  *
- * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software will be governed by the Apache License, version 2.0.
+ * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software
+ * will be governed by the Apache License, version 2.0.
  */
 
 #pragma once
 
 #include <arcticdb/entity/types.hpp>
-#include <arcticdb/log/log.hpp>
-#include <arcticdb/storage/store.hpp>
-#include <arcticdb/stream/stream_writer.hpp>
-#include <arcticdb/stream/stream_reader.hpp>
-#include <arcticdb/entity/atom_key.hpp>
-#include <arcticdb/entity/ref_key.hpp>
-#include <arcticdb/stream/index_aggregator.hpp>
-#include <arcticdb/util/variant.hpp>
-#include <arcticdb/util/configs_map.hpp>
-#include <arcticdb/util/storage_lock.hpp>
-#include <arcticdb/util/key_utils.hpp>
-#include <arcticdb/storage/storage_exceptions.hpp>
-#include <arcticdb/version/version_functions.hpp>
-#include <arcticdb/version/version_map_batch_methods.hpp>
-
-#include <folly/Range.h>
-
-#include <cstdlib>
+#include <arcticdb/async/base_task.hpp>
+#include <arcticdb/version/version_map.hpp>
+#include <arcticdb/storage/open_mode.hpp>
+#include <folly/futures/Future.h>
 #include <set>
-#include <mutex>
-
-#define SYMBOL_LIST_RUNTIME_LOG(...) ARCTICDB_RUNTIME_DEBUG(log::version(), "Symbol List: {}: ", __func__, __VA_ARGS__)
+#include <util/storage_lock.hpp>
 
 namespace arcticdb {
+enum class ActionType : uint8_t { ADD, DELETE };
 
-using namespace arcticdb::stream;
+constexpr VersionId unknown_version_id = std::numeric_limits<VersionId>::max();
 
-static const char* const CompactionId = "__symbols__";
-static const char* const AddSymbol = "__add__";
-static const char* const DeleteSymbol = "__delete__";
-static const char* const CompactionLockName = "SymbolListCompactionLock";
+// Compact representation of a SYMBOL_LIST journal AtomKey, packed to a fixed 26 bytes so the size
+// is consistent across architectures (an unpacked layout would pad to 32+ depending on the target).
+// Stores only the fields needed to reconstruct the full AtomKey for deletion.
+// The symbol (start_index / map key) is held separately by the containing JournalMapType.
+#pragma pack(push)
+#pragma pack(1)
+struct JournalEntryData {
+    entity::VersionId key_version_id; // 8 bytes
+    timestamp creation_ts;            // 8 bytes
+    entity::ContentHash content_hash; // 8 bytes
+    ActionType action;                // 1 byte
+    bool is_new_style;                // 1 byte
+
+    explicit JournalEntryData(const AtomKey& key);
+
+    // Logical constructor from a (reference id, time, action) triple. content_hash is left zero as it
+    // is not part of the logical identity is_problematic cares about; use the AtomKey constructor when
+    // the entry must round-trip back to a deletable key.
+    JournalEntryData(entity::VersionId reference_id, timestamp creation_time, ActionType action_type) :
+        key_version_id(reference_id),
+        creation_ts(creation_time),
+        content_hash(0),
+        action(action_type),
+        is_new_style(reference_id != unknown_version_id) {}
+
+    // Old-style keys carry no usable version id, so they report unknown_version_id.
+    [[nodiscard]] entity::VersionId reference_id() const { return is_new_style ? key_version_id : unknown_version_id; }
+};
+static_assert(sizeof(JournalEntryData) == 26);
+#pragma pack(pop)
+
+using JournalMapType = std::unordered_map<StreamId, std::vector<JournalEntryData>>;
+
+struct SymbolListEntry;
+using CollectionType = std::vector<SymbolListEntry>;
+
+enum class WillAttemptCompaction : uint8_t {
+    YES,                         // write access available and compaction not explicitly disabled
+    NO_INSUFFICIENT_PERMISSIONS, // library opened without delete access
+    NO_DISABLED                  // compaction explicitly disabled by caller
+};
+
+// Result of the single-pass scan over SYMBOL_LIST keys. When compacting, update_map and
+// compaction_keys are consumed by compact_internal; otherwise they are cleared after the merge.
+struct JournalResult {
+    std::optional<AtomKey> compaction_key;
+    size_t total_key_count = 0;
+    // Journal keys stored as JournalEntryData (26 B each); reconstructed in batches during compact_internal.
+    JournalMapType update_map;
+    // VariantKeys of all compaction keys found during scan (typically 0–1); the stale ones are
+    // freed immediately after compact_internal deletes them.
+    std::vector<VariantKey> compaction_keys;
+};
+
+struct LoadResult {
+    JournalResult journal_;
+    CollectionType symbols_;
+};
+
+struct SymbolListData {
+    StreamId type_holder_;
+    uint32_t seed_;
+    std::shared_ptr<VersionMap> version_map_;
+    std::atomic<bool> warned_expected_slowdown_ = false;
+
+    explicit SymbolListData(
+            std::shared_ptr<VersionMap> version_map, StreamId type_indicator = StringId(), uint32_t seed = 0
+    );
+};
+
+constexpr std::string_view CompactionId = "__symbols__";
+constexpr std::string_view CompactionLockName = "SymbolListCompactionLock";
+constexpr std::string_view AddSymbol = "__add__";
+constexpr std::string_view DeleteSymbol = "__delete__";
+
+inline StreamId action_id(ActionType action) {
+    switch (action) {
+    case ActionType::ADD:
+        return StringId{AddSymbol};
+    case ActionType::DELETE:
+        return StringId{DeleteSymbol};
+    default:
+        util::raise_rte("Unknown action type {}", static_cast<uint8_t>(action));
+    }
+}
+
+struct SymbolEntryData {
+    util::MagicNum<'S', 'd', 'a', 't'> magic_;
+    entity::VersionId reference_id_;
+    timestamp timestamp_;
+    ActionType action_;
+
+    SymbolEntryData(entity::VersionId reference_id, timestamp time, ActionType action) :
+        reference_id_(reference_id),
+        timestamp_(time),
+        action_(action) {}
+
+    explicit SymbolEntryData(const JournalEntryData& ck) :
+        reference_id_(ck.reference_id()),
+        timestamp_(ck.creation_ts),
+        action_(ck.action) {}
+
+    void verify() const { magic_.check(); }
+};
+
+inline bool operator==(const SymbolEntryData& l, const SymbolEntryData& r) {
+    return l.reference_id_ == r.reference_id_ && l.action_ == r.action_;
+}
+
+struct SymbolListEntry : public SymbolEntryData {
+    StreamId stream_id_;
+
+    SymbolListEntry(StreamId stream_id, entity::VersionId reference_id, timestamp reference_time, ActionType action) :
+        SymbolEntryData(reference_id, reference_time, action),
+        stream_id_(std::move(stream_id)) {}
+};
+
+struct ProblematicResult {
+    std::optional<SymbolEntryData> problem_;
+    bool contains_unknown_reference_ids_ = false;
+
+    explicit ProblematicResult(const SymbolEntryData& data) : problem_(data) {}
+
+    explicit ProblematicResult(bool old_style_refs) : contains_unknown_reference_ids_(old_style_refs) {}
+
+    [[nodiscard]] VersionId reference_id() const { return problem_->reference_id_; }
+
+    [[nodiscard]] timestamp time() const { return problem_->timestamp_; }
+
+    [[nodiscard]] ActionType action() const { return problem_->action_; }
+
+    explicit operator bool() const { return static_cast<bool>(problem_); }
+};
+
+inline ProblematicResult cannot_determine_validity() { return ProblematicResult{true}; }
+
+inline ProblematicResult not_a_problem() { return ProblematicResult{false}; }
+
+struct SymbolVectorResult {
+    ProblematicResult problematic_result_;
+    bool all_same_version_ = false;
+    bool all_same_action_ = false;
+    size_t last_id_count_ = 0;
+};
+
+ProblematicResult is_problematic(
+        const SymbolListEntry& existing, const std::vector<JournalEntryData>& updated, timestamp min_allowed_interval
+);
+
+ProblematicResult is_problematic(const std::vector<JournalEntryData>& updated, timestamp min_allowed_interval);
+
+LoadResult attempt_load(
+        const std::shared_ptr<VersionMap>& version_map, const std::shared_ptr<Store>& store, SymbolListData& data,
+        WillAttemptCompaction will_attempt_compaction
+);
 
 class SymbolList {
-    using StreamId = entity::StreamId;
-    using CollectionType  = std::set<StreamId>;
-    using KeyVector = std::vector<entity::AtomKey>;
-
-    StreamId type_holder_;
-    uint64_t max_delta_ = 0;
-    std::shared_ptr<VersionMap> version_map_;
+    SymbolListData data_;
 
   public:
-    explicit SymbolList(std::shared_ptr<VersionMap> version_map, StreamId type_indicator = StringId()) :
-        type_holder_(std::move(type_indicator)),
-        max_delta_(ConfigsMap::instance()->get_int("SymbolList.MaxDelta", 500)),
-        version_map_(std::move(version_map)){
+    explicit SymbolList(
+            std::shared_ptr<VersionMap> version_map, StreamId type_indicator = StringId(), uint32_t seed = 0
+    ) :
+        data_(std::move(version_map), std::move(type_indicator), seed) {}
+
+    template<StreamIdSet R>
+    R load(const std::shared_ptr<VersionMap>& version_map, const std::shared_ptr<Store>& store, bool no_compaction) {
+        const WillAttemptCompaction will_attempt_compaction = [&]() {
+            if (no_compaction)
+                return WillAttemptCompaction::NO_DISABLED;
+            if (store->open_mode() < storage::OpenMode::DELETE)
+                return WillAttemptCompaction::NO_INSUFFICIENT_PERMISSIONS;
+            return WillAttemptCompaction::YES;
+        }();
+        LoadResult load_result = ExponentialBackoff<StorageException>(100, 2000).go(
+                [this, &version_map, &store, will_attempt_compaction]() {
+                    return attempt_load(version_map, store, data_, will_attempt_compaction);
+                }
+        );
+
+        // Build output before compaction — compact_internal moves symbols_ into write_symbols
+        R output;
+        for (const auto& entry : load_result.symbols_) {
+            if (entry.action_ == ActionType::ADD)
+                output.insert(entry.stream_id_);
+        }
+
+        if (will_attempt_compaction == WillAttemptCompaction::YES && needs_compaction(load_result)) {
+            ARCTICDB_RUNTIME_DEBUG(log::symbol(), "Compaction necessary. Obtaining lock...");
+            try {
+                if (StorageLock lock{StringId{CompactionLockName}}; lock.try_lock(store)) {
+                    OnExit x([&lock, &store] { lock.unlock(store); });
+
+                    ARCTICDB_RUNTIME_DEBUG(log::symbol(), "Running compaction under lock");
+                    compact_internal(store, load_result);
+                } else {
+                    ARCTICDB_RUNTIME_DEBUG(
+                            log::symbol(),
+                            "Symbol list compaction will be skipped: failed to acquire the compaction lock, "
+                            "indicating another process is currently compacting."
+                    );
+                }
+            } catch (const std::exception& ex) {
+                log::symbol().warn("Ignoring error while trying to compact the symbol list: {}", ex.what());
+            }
+        }
+
+        return output;
     }
 
-    CollectionType load(const std::shared_ptr<Store>& store, bool no_compaction) {
-        return ExponentialBackoff<std::runtime_error>(100, 2000).go([&]() {
-            SYMBOL_LIST_RUNTIME_LOG("Symbol list load attempt");
-            return load_symbols(store, no_compaction);
-        });
-    }
-
-    std::vector<StreamId> get_symbols(const std::shared_ptr<Store>& store, bool no_compaction=false) {
-        SYMBOL_LIST_RUNTIME_LOG("no_compaction={}", no_compaction); // function name logged in macro
-        auto symbols = load(store, no_compaction);
+    std::vector<StreamId> get_symbols(const std::shared_ptr<Store>& store, bool no_compaction = false) {
+        auto symbols = load<std::set<StreamId>>(data_.version_map_, store, no_compaction);
         return {std::make_move_iterator(symbols.begin()), std::make_move_iterator(symbols.end())};
     }
 
-    std::set<StreamId> get_symbol_set(const std::shared_ptr<Store>& store) {
-        SYMBOL_LIST_RUNTIME_LOG("called");
-        return load(store, false);
+    template<typename R = std::set<StreamId>>
+    R get_symbol_set(const std::shared_ptr<Store>& store) {
+        return load<R>(data_.version_map_, store, false);
     }
 
-    void add_symbol(const std::shared_ptr<Store>& store, const StreamId& symbol) {
-        SYMBOL_LIST_RUNTIME_LOG("{}", symbol);
-        write_symbol(store, symbol);
-    }
+    size_t compact(const std::shared_ptr<Store>& store);
 
-    void remove_symbol(const std::shared_ptr<Store>& store, const StreamId& symbol) {
-        SYMBOL_LIST_RUNTIME_LOG("{}", symbol);
-        delete_symbol(store, symbol);
-    }
+    static void add_symbol(const std::shared_ptr<Store>& store, const StreamId& symbol, entity::VersionId reference_id);
 
-    void clear(const std::shared_ptr<Store>& store) {
-        delete_all_keys_of_type(KeyType::SYMBOL_LIST, store, true);
-    }
+    static void remove_symbol(
+            const std::shared_ptr<Store>& store, const StreamId& symbol, entity::VersionId reference_id
+    );
 
-    void reload(const std::shared_ptr<Store>& store) {
-        clear(store);
-        load(store, false);
-    }
+    static void clear(const std::shared_ptr<Store>& store);
 
-private:
-    // Making each function return the collection instead of using a shared field removes the possibility of the field
-    // being left blank by mistake
-    CollectionType load_symbols(const std::shared_ptr<Store>& store, bool no_compaction);
+  private:
+    void compact_internal(const std::shared_ptr<Store>& store, LoadResult& load_result) const;
 
-    CollectionType compact(std::shared_ptr<Store> store, const std::vector<AtomKey>& symbol_keys);
-
-    void write_symbol(const std::shared_ptr<Store>& store, const StreamId& symbol) {
-        write_journal(store, symbol, AddSymbol);
-    }
-
-    void delete_symbol(const std::shared_ptr<Store>& store, const StreamId& symbol) {
-        write_journal(store, symbol, DeleteSymbol);
-    }
-
-    void write_journal(const std::shared_ptr<Store>& store, const StreamId& symbol, std::string action);
-
-    [[nodiscard]] CollectionType load_from_version_keys(const std::shared_ptr<Store>& store);
-
-    [[nodiscard]] folly::Future<VariantKey> write_symbols(
-            const std::shared_ptr<Store>& store,
-            const CollectionType& symbols,
-            const StreamId& stream_id,
-            timestamp creation_ts);
-
-    [[nodiscard]] CollectionType load_from_storage(const std::shared_ptr<StreamSource>& store, const
-        std::vector<AtomKey>& keys);
-
-    void read_list_from_storage(const std::shared_ptr<StreamSource>& store, const AtomKey& key,
-            CollectionType& symbols);
-
-    [[nodiscard]] KeyVector get_all_symbol_list_keys(const std::shared_ptr<StreamSource>& store) const;
-
-    void delete_keys(
-            std::shared_ptr<Store> store, const KeyVector& lists);
-
-    std::optional<KeyVector::difference_type> last_compaction(const KeyVector& keys);
-
-    inline StreamDescriptor symbol_stream_descriptor(const StreamId& stream_id) {
-        auto data_type = std::holds_alternative<StringId>(type_holder_) ? DataType::ASCII_DYNAMIC64 : DataType::UINT64;
-        return StreamDescriptor{stream_descriptor(stream_id, RowCountIndex(), {
-            scalar_field_proto(data_type, "symbol")}
-        )};
-    };
-
-    inline StreamDescriptor journal_stream_descriptor(const StreamId& action, const StreamId& id) {
-        return util::variant_match(id,
-        [&action] (const NumericId&) {
-            return StreamDescriptor{stream_descriptor(action, RowCountIndex(), { scalar_field_proto(DataType::UINT64, "symbol") })};
-        },
-        [&action] (const StringId&) {
-            return StreamDescriptor{stream_descriptor(action, RowCountIndex(), { scalar_field_proto(DataType::UTF_DYNAMIC64, "symbol") })};
-        });
-    };
+    [[nodiscard]] bool needs_compaction(const LoadResult& load_result) const;
 };
+
+void delete_keys(const std::shared_ptr<Store>& store, std::vector<AtomKey>&& remove, const AtomKey& exclude);
 
 struct WriteSymbolTask : async::BaseTask {
     const std::shared_ptr<Store> store_;
     std::shared_ptr<SymbolList> symbol_list_;
     const StreamId stream_id_;
+    const entity::VersionId reference_id_;
 
     WriteSymbolTask(
-            std::shared_ptr<Store> store,
-            std::shared_ptr<SymbolList> symbol_list,
-            StreamId stream_id) :
-            store_(store),
-            symbol_list_(symbol_list),
-            stream_id_(stream_id) {
-    }
+            std::shared_ptr<Store> store, std::shared_ptr<SymbolList> symbol_list, StreamId stream_id,
+            entity::VersionId reference_id
+    ) :
+        store_(std::move(store)),
+        symbol_list_(std::move(symbol_list)),
+        stream_id_(std::move(stream_id)),
+        reference_id_(reference_id) {}
 
     folly::Future<folly::Unit> operator()() {
-        symbol_list_->add_symbol(store_, stream_id_);
+        SymbolList::add_symbol(store_, stream_id_, reference_id_);
         return folly::Unit{};
     }
-
 };
 
-} //namespace arcticdb
+struct DeleteSymbolTask : async::BaseTask {
+    const std::shared_ptr<Store> store_;
+    const std::shared_ptr<SymbolList> symbol_list_;
+    const StreamId& stream_id_;
+    const entity::VersionId reference_id_;
+
+    DeleteSymbolTask(
+            std::shared_ptr<Store> store, std::shared_ptr<SymbolList> symbol_list, const StreamId& stream_id,
+            entity::VersionId reference_id
+    ) :
+        store_(std::move(store)),
+        symbol_list_(std::move(symbol_list)),
+        stream_id_(stream_id),
+        reference_id_(reference_id) {}
+
+    folly::Future<folly::Unit> operator()() {
+        SymbolList::remove_symbol(store_, stream_id_, reference_id_);
+        return folly::Unit{};
+    }
+};
+
+} // namespace arcticdb
+
+namespace fmt {
+
+template<>
+struct formatter<arcticdb::ActionType> {
+    template<typename ParseContext>
+    constexpr auto parse(ParseContext& ctx) {
+        return ctx.begin();
+    }
+
+    template<typename FormatContext>
+    auto format(arcticdb::ActionType a, FormatContext& ctx) const {
+        return fmt::format_to(ctx.out(), "{}", a == arcticdb::ActionType::ADD ? "ADD" : "DELETE");
+    }
+};
+
+template<>
+struct formatter<arcticdb::SymbolEntryData> {
+    template<typename ParseContext>
+    constexpr auto parse(ParseContext& ctx) {
+        return ctx.begin();
+    }
+
+    template<typename FormatContext>
+    auto format(const arcticdb::SymbolEntryData& s, FormatContext& ctx) const {
+        return fmt::format_to(ctx.out(), "[{},{}@{}]", s.reference_id_, s.action_, s.timestamp_);
+    }
+};
+
+template<>
+struct formatter<arcticdb::WillAttemptCompaction> {
+    template<typename ParseContext>
+    constexpr auto parse(ParseContext& ctx) {
+        return ctx.begin();
+    }
+
+    template<typename FormatContext>
+    auto format(arcticdb::WillAttemptCompaction t, FormatContext& ctx) const {
+        switch (t) {
+        case arcticdb::WillAttemptCompaction::YES:
+            return fmt::format_to(ctx.out(), "Compaction will be attempted within this call");
+        case arcticdb::WillAttemptCompaction::NO_INSUFFICIENT_PERMISSIONS:
+            return fmt::format_to(ctx.out(), "Compaction is disabled (library opened with insufficient permissions)");
+        case arcticdb::WillAttemptCompaction::NO_DISABLED:
+            return fmt::format_to(ctx.out(), "Compaction is explicitly disabled for this call");
+        default:
+            arcticdb::util::raise_rte("Unrecognized WillAttemptCompaction {}", int(t));
+        }
+    }
+};
+
+} // namespace fmt

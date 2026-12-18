@@ -1,3 +1,10 @@
+/*
+Copyright 2026 Man Group Operations Limited
+
+Use of this software is governed by the Business Source License 1.1 included in the file licenses/BSL.txt.
+
+As of the Change Date specified in that file, in accordance with the Business Source License, use of this software will be governed by the Apache License, version 2.0.
+*/
 syntax = "proto3";
 
 package arcticc.pb2.encoding_pb2;
@@ -19,11 +26,28 @@ message SegmentHeader {
         ROWCOUNT = 0;
         XX_HASH = 1;
     }
-    HashType hashing_algo = 6; // defaults to none
+    reserved 6; // unused
     EncodedField metadata_field = 7;  // optional metadata encoding
     EncodedField string_pool_field = 8; // string pool
     bool compacted = 9; // is the segment the result of a compaction
+    reserved 10 to 12; // No longer used
+    uint32 encoding_version = 13;
 }
+
+message FieldStats {
+    uint64 min = 1;
+    uint64 max = 2;
+    uint32 unique_count = 3;
+    bool sorted = 4;
+    uint32 set = 5;
+
+    enum UniqueCountPrecision {
+        PRECISE = 0;
+        HYPERLOGLOG = 1;
+    }
+
+    UniqueCountPrecision unique_count_precision = 6;
+};
 
 message EncodedField {
     /* Captures the variant field encoding */
@@ -31,6 +55,9 @@ message EncodedField {
         NDArrayEncodedField ndarray = 2;
         DictionaryEncodedField dictionary = 3;
     }
+    uint32 offset = 4;
+    uint32 num_elements = 5;
+    FieldStats stats = 6;
 }
 
 message VariantCodec {
@@ -103,6 +130,3 @@ message DictionaryEncodedField {
     NDArrayEncodedField values = 1; // aka level in pandas multi index
     NDArrayEncodedField positions = 2; // aka label in pandas multi index
 }
-
-
-

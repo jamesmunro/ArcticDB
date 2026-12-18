@@ -1,20 +1,21 @@
 # Parallel Writes
 
-[As mentioned](../../faq#how-does-arcticdb-handle-concurrent-writers), ArcticDB fundamentally does not support concurrent writers to a single symbol - *unless the data is concurrently written as staged data*!
+[As mentioned](../faq.md#how-does-arcticdb-handle-concurrent-writers), ArcticDB fundamentally does not support concurrent writers to a single symbol - *unless the data is concurrently written as staged data*!
 
 Staged data is not available to read, and requires a process to finalize all staged data prior to it being available for reading. **Each unit of staged data must not overlap with any other unit of staged data** - 
 as a result **staged data must be timeseries indexed**. The below code uses Spark to concurrently write to a single symbol in parallel, before finalizing the data:
 
 ``` py linenums="1"
 import pyspark
+import arcticdb as adb
 
 # This example assumes the below variables (host, bucket, access, secret) are validly set
-ac = Arctic(f"s3://{HOST}:{BUCKET}?access={ACCESS}&secret={SECRET})
+ac = adb.Arctic(f"s3://{HOST}:{BUCKET}?access={ACCESS}&secret={SECRET})
 
 def _load(work):
     # This method is run in parallel via Spark.
     host, bucket, access, secret, symbol, library, file_path = work
-    ac = Arctic(f"s3://{host}:{bucket}?access={access}&secret={secret}")
+    ac = adb.Arctic(f"s3://{host}:{bucket}?access={access}&secret={secret}")
 
     library = ac[library]
 
@@ -23,7 +24,7 @@ def _load(work):
     df.index = df.index.to_datetime()
 
     # When staged, the written data is not available to read until finalized.
-    library.write(symbol, df, staged=True)
+    library.stage(symbol, df)
 
 symbol = "my_data"
 library = "my_library"

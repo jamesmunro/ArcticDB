@@ -1,56 +1,60 @@
-/* Copyright 2023 Man Group Operations Limited
+/* Copyright 2026 Man Group Operations Limited
  *
  * Use of this software is governed by the Business Source License 1.1 included in the file licenses/BSL.txt.
  *
- * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software will be governed by the Apache License, version 2.0.
+ * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software
+ * will be governed by the Apache License, version 2.0.
  */
 
 #pragma once
 
-#include <arcticdb/util/buffer.hpp>
-#include <arcticdb/entity/protobufs.hpp>
 #include <arcticdb/storage/common.hpp>
-#include <arcticdb/codec/encoding_sizes.hpp>
-#include <google/protobuf/io/zero_copy_stream_impl.h>
+#include <arcticdb/codec/segment_header.hpp>
+#include <arcticdb/entity/stream_descriptor.hpp>
+#include <arcticdb/util/variant.hpp>
 #include <google/protobuf/arena.h>
-#include <arcticdb/util/buffer_pool.hpp>
-
-#include <iostream>
 #include <variant>
+#include <any>
 
 namespace arcticdb {
 
 namespace segment_size {
-inline std::tuple<size_t, size_t> compressed(const arcticdb::proto::encoding::SegmentHeader& seg_hdr) {
-    size_t metadata_size = 0;
-    // If we have metadata it is part of the buffer size, otherwise the allocated buffer is much too small
-    if (seg_hdr.has_metadata_field())
-        metadata_size = encoding_size::compressed_size(seg_hdr.metadata_field().ndarray());
 
-    size_t string_pool_size = 0;
-    if (seg_hdr.has_string_pool_field())
-        string_pool_size = encoding_size::compressed_size(seg_hdr.string_pool_field().ndarray());
+struct SegmentCompressedSize {
+    size_t string_pool_size_ = 0U;
+    size_t total_buffer_size_ = 0U;
+    size_t body_size_ = 0U;
+};
 
-    std::size_t buffer_size = encoding_size::compressed_size(seg_hdr) + metadata_size + string_pool_size;
-    return {string_pool_size, buffer_size};
+SegmentCompressedSize compressed(const arcticdb::proto::encoding::SegmentHeader& seg_hdr);
+} // namespace segment_size
+
+struct SegmentHeaderProtoWrapper {
+    arcticdb::proto::encoding::SegmentHeader* header_;
+    std::unique_ptr<google::protobuf::Arena> arena_;
+
+    [[nodiscard]] const auto& proto() const { return *header_; }
+
+    [[nodiscard]] auto& proto() { return *header_; }
+};
+
+SegmentHeaderProtoWrapper decode_protobuf_header(const uint8_t* data, size_t header_bytes_size);
+
+arcticdb::proto::encoding::SegmentHeader generate_v1_header(const SegmentHeader& header, const StreamDescriptor& desc);
+
+static constexpr uint16_t HEADER_VERSION_V1 = 1;
+static constexpr uint16_t HEADER_VERSION_V2 = 2;
+
+inline EncodingVersion encoding_version(const storage::LibraryDescriptor::VariantStoreConfig& cfg) {
+    return util::variant_match(
+            cfg,
+            [](const arcticdb::proto::storage::VersionStoreConfig& version_config) {
+                return EncodingVersion(version_config.encoding_version());
+            },
+            [](std::monostate) { return EncodingVersion::V1; }
+    );
 }
-
-inline std::tuple<size_t, size_t> uncompressed(const arcticdb::proto::encoding::SegmentHeader& seg_hdr) {
-    size_t metadata_size = 0;
-    // If we have metadata it is part of the buffer size, otherwise the allocated buffer is much too small
-    if (seg_hdr.has_metadata_field())
-        metadata_size = encoding_size::uncompressed_size(seg_hdr.metadata_field().ndarray());
-
-    size_t string_pool_size = 0;
-    if (seg_hdr.has_string_pool_field())
-        string_pool_size = encoding_size::uncompressed_size(seg_hdr.string_pool_field().ndarray());
-
-    std::size_t buffer_size = encoding_size::uncompressed_size(seg_hdr) + metadata_size + string_pool_size;
-    return {string_pool_size, buffer_size};
-}
-}
-
-
+void set_body_fields(SegmentHeader& seg_hdr, const uint8_t* src);
 
 /*
  * Segment contains compressed data as returned from storage. When reading data the next step will usually be to
@@ -60,181 +64,191 @@ inline std::tuple<size_t, size_t> uncompressed(const arcticdb::proto::encoding::
  */
 class Segment {
   public:
-    constexpr static uint16_t MAGIC_NUMBER = 0xFA57;
-    constexpr static uint16_t ENCODING_VERSION = 1;
+    Segment() = default;
 
-    struct FixedHeader {
-        //TODO we have two magic number classes now
-        std::uint16_t magic_number;
-        std::uint16_t encoding_version;
-        std::uint32_t header_bytes;
+    Segment(SegmentHeader&& header, std::shared_ptr<Buffer> buffer, std::shared_ptr<SegmentDescriptorImpl> data,
+            std::shared_ptr<FieldCollection> fields, StreamId stream_id, size_t size) :
+        header_(std::move(header)),
+        buffer_(std::move(buffer)),
+        desc_(std::move(data), std::move(fields), std::move(stream_id)),
+        size_(size) {}
 
-        void write(std::uint8_t *dst) const {
-            ARCTICDB_DEBUG(log::codec(), "Writing header with size {}", header_bytes);
-            auto h = reinterpret_cast<FixedHeader *>(dst);
-            *h = *this;
-        }
+    Segment(SegmentHeader&& header, BufferView buffer, std::shared_ptr<SegmentDescriptorImpl> data,
+            std::shared_ptr<FieldCollection> fields, StreamId stream_id, size_t size) :
+        header_(std::move(header)),
+        buffer_(buffer),
+        desc_(std::move(data), std::move(fields), std::move(stream_id)),
+        size_(size) {}
 
-        void write(std::ostream &dst){
-            dst.write(reinterpret_cast<char*>(this), sizeof(FixedHeader));
-        }
-    };
+    Segment(SegmentHeader&& header, VariantBuffer&& buffer, std::shared_ptr<SegmentDescriptorImpl> data,
+            std::shared_ptr<FieldCollection> fields, StreamId stream_id, size_t size) :
+        header_(std::move(header)),
+        buffer_(std::move(buffer)),
+        desc_(std::move(data), std::move(fields), std::move(stream_id)),
+        size_(size) {}
 
-    constexpr static std::size_t FIXED_HEADER_SIZE = sizeof(FixedHeader);
-
-    Segment() :
-        header_(google::protobuf::Arena::CreateMessage<arcticdb::proto::encoding::SegmentHeader>(arena_.get())) {
-    }
-
-    Segment(std::unique_ptr<google::protobuf::Arena>&& arena, arcticdb::proto::encoding::SegmentHeader* header, std::shared_ptr<Buffer> &&buffer) :
-        arena_(std::move(arena)),
-        header_(header),
-        buffer_(std::move(buffer)) {
-    }
-
-    Segment(std::unique_ptr<google::protobuf::Arena>&& arena, arcticdb::proto::encoding::SegmentHeader* header,  BufferView &&buffer) :
-        arena_(std::move(arena)),
-        header_(header),
-        buffer_(std::move(buffer)) {}
-
-    // for rvo only, go to solution should be to move
-    Segment(const Segment &that) :
-    header_(google::protobuf::Arena::CreateMessage<arcticdb::proto::encoding::SegmentHeader>(arena_.get())) {
-        header_->CopyFrom(*that.header_);
-        auto b = std::make_shared<Buffer>();
-        util::variant_match(that.buffer_,
-            [] (const std::monostate&) {/* Uninitialized buffer */},
-            [&b](const BufferView& buf) { buf.copy_to(*b); },
-            [&b](const std::shared_ptr<Buffer>& buf) { buf->copy_to(*b); }
-            );
-        buffer_ = std::move(b);
-    }
-
-    Segment &operator=(const Segment &that) {
-        header_->CopyFrom(*that.header_);
-        auto b = std::make_shared<Buffer>();
-        util::variant_match(that.buffer_,
-                            [] (const std::monostate&) {/* Uninitialized buffer */},
-                            [&b](const BufferView& buf) { buf.copy_to(*b); },
-                            [&b](const std::shared_ptr<Buffer>& buf) { buf->copy_to(*b); }
-                            );
-        buffer_ = std::move(b);
-        return *this;
-    }
-
-    Segment(Segment &&that) noexcept {
+    Segment(Segment&& that) noexcept {
         using std::swap;
         swap(header_, that.header_);
-        swap(arena_, that.arena_);
-        move_buffer(std::move(that));
+        swap(desc_, that.desc_);
+        swap(keepalive_, that.keepalive_);
+        swap(size_, that.size_);
+        buffer_.move_buffer(std::move(that.buffer_));
     }
 
-    Segment &operator=(Segment &&that) noexcept {
+    Segment& operator=(Segment&& that) noexcept {
         using std::swap;
         swap(header_, that.header_);
-        swap(arena_, that.arena_);
-        move_buffer(std::move(that));
+        swap(desc_, that.desc_);
+        swap(keepalive_, that.keepalive_);
+        swap(size_, that.size_);
+        buffer_.move_buffer(std::move(that.buffer_));
         return *this;
     }
 
     ~Segment() = default;
 
-    static Segment from_buffer(std::shared_ptr<Buffer>&& buf);
+    static Segment from_buffer(const std::shared_ptr<Buffer>& buf);
 
-    void set_buffer(VariantBuffer&& buffer) {
-        buffer_ = std::move(buffer);
+    void set_buffer(VariantBuffer&& buffer) { buffer_ = std::move(buffer); }
+
+    static Segment from_bytes(const std::uint8_t* src, std::size_t readable_size, bool copy_data = false);
+
+    void write_to(std::uint8_t* dst);
+
+    std::tuple<uint8_t*, size_t, std::unique_ptr<Buffer>> serialize_header();
+
+    size_t write_proto_header(uint8_t* dst, size_t total_header_size);
+
+    [[nodiscard]] std::size_t size() const {
+        util::check(size_.has_value(), "Segment size has not been set");
+        return *size_;
     }
 
-    static Segment from_bytes(std::uint8_t *src, std::size_t readable_size, bool copy_data = false);
+    [[nodiscard]] std::size_t calculate_size() {
+        size_ = FIXED_HEADER_SIZE + segment_header_bytes_size() + buffer_bytes();
 
-    void write_to(std::uint8_t *dst, std::size_t hdr_sz);
-
-    std::pair<uint8_t*, size_t> try_internal_write(std::shared_ptr<Buffer>& tmp, size_t hdr_size);
-
-    void write_header(uint8_t* dst, size_t hdr_size);
-
-    [[nodiscard]] std::size_t total_segment_size() const {
-        return total_segment_size(segment_header_bytes_size());
+        return *size_;
     }
 
-    [[nodiscard]] std::size_t total_segment_size(std::size_t hdr_size) const {
-        auto total = FIXED_HEADER_SIZE + hdr_size + buffer_bytes();
-        ARCTICDB_TRACE(log::storage(), "Total segment size {} + {} + {} = {}", FIXED_HEADER_SIZE, hdr_size, buffer_bytes(), total);
-        return total;
+    const arcticdb::proto::encoding::SegmentHeader& generate_header_proto();
+
+    [[nodiscard]] size_t proto_size() {
+        util::check(static_cast<bool>(proto_), "Proto has not been generated");
+        return proto_size_;
     }
 
-    [[nodiscard]] std::size_t segment_header_bytes_size() const {
-        return header_->ByteSizeLong();
+    [[nodiscard]] std::size_t segment_header_bytes_size() {
+        if (header_.encoding_version() == EncodingVersion::V1) {
+            generate_header_proto();
+            return proto_size();
+        } else
+            return header_.bytes();
     }
 
-    [[nodiscard]] std::size_t buffer_bytes() const {
-        std::size_t s = 0;
-         util::variant_match(buffer_,
-           [] (const std::monostate&) { /* Uninitialized buffer */},
-           [&s](const BufferView& b) { s = b.bytes(); },
-           [&s](const std::shared_ptr<Buffer>& b) { s = b->bytes(); });
+    [[nodiscard]] std::size_t buffer_bytes() const { return buffer_.bytes(); }
 
-        return s;
-    }
+    SegmentHeader& header() { return header_; }
 
-    arcticdb::proto::encoding::SegmentHeader &header() {
-        return *header_;
-    }
+    [[nodiscard]] const SegmentHeader& header() const { return header_; }
 
-    [[nodiscard]] const arcticdb::proto::encoding::SegmentHeader &header() const {
-        return *header_;
-    }
-
-    [[nodiscard]] BufferView buffer() const {
-        if (std::holds_alternative<std::shared_ptr<Buffer>>(buffer_)) {
-            return std::get<std::shared_ptr<Buffer>>(buffer_)->view();
-        } else {
-            return std::get<BufferView>(buffer_);
-        }
-    }
-
-    [[nodiscard]] bool is_uninitialized() const {
-        return std::holds_alternative<std::monostate>(buffer_);
-    }
+    [[nodiscard]] BufferView buffer() const { return buffer_.view(); }
 
     [[nodiscard]] bool is_empty() const {
-        return is_uninitialized() || (buffer().bytes() == 0 && header_->ByteSizeLong() == 0);
+        return buffer_.is_uninitialized() || (buffer().bytes() == 0 && header_.empty());
     }
 
-    [[nodiscard]] bool is_owning_buffer() const {
-        return std::holds_alternative<std::shared_ptr<Buffer>>(buffer_);
-    }
+    [[nodiscard]] std::shared_ptr<FieldCollection> fields_ptr() const;
+
+    [[nodiscard]] size_t fields_size() const;
+
+    [[nodiscard]] const Field& fields(size_t pos) const;
 
     void force_own_buffer() {
-        if (!is_owning_buffer()) {
-            auto b = std::make_shared<Buffer>();
-            std::get<BufferView>(buffer_).copy_to(*b);
-            buffer_ = std::move(b);
-        }
+        buffer_.force_own_buffer();
+        keepalive_.reset();
     }
+
+    // For external language tools, not efficient
+    [[nodiscard]] std::vector<std::string_view> fields_vector() const {
+        std::vector<std::string_view> fields;
+        for (const auto& field : desc_.fields())
+            fields.push_back(field.name());
+
+        return fields;
+    }
+
+    void set_keepalive(std::any&& keepalive) { keepalive_ = std::move(keepalive); }
+
+    [[nodiscard]] const std::any& keepalive() const { return keepalive_; }
+
+    [[nodiscard]] const StreamDescriptor& descriptor() const { return desc_; }
+
+    Segment clone() const { return Segment{header_.clone(), buffer_.clone(), desc_.clone(), size_}; }
+
+    static Segment initialize(
+            SegmentHeader&& header, std::shared_ptr<Buffer>&& buffer, std::shared_ptr<SegmentDescriptorImpl> data,
+            std::shared_ptr<FieldCollection> fields, StreamId stream_id
+    ) {
+        return {std::move(header), std::move(buffer), std::move(data), std::move(fields), std::move(stream_id)};
+    }
+
+    void set_fields(FieldCollection&& fields);
 
   private:
-    void move_buffer(Segment &&that) {
-        if(is_uninitialized() || that.is_uninitialized()) {
-            std::swap(buffer_, that.buffer_);
-        } else if (!(is_owning_buffer() ^ that.is_owning_buffer())) {
-            if (is_owning_buffer()) {
-                swap(*std::get<std::shared_ptr<Buffer>>(buffer_), *std::get<std::shared_ptr<Buffer>>(that.buffer_));
-            } else {
-                swap(std::get<BufferView>(buffer_), std::get<BufferView>(that.buffer_));
-            }
-        } else if (is_owning_buffer()) {
-            log::storage().info("Copying segment");
-            // data of segment being moved is not owned, moving it is dangerous, copying instead
-            that.buffer().copy_to(*std::get<std::shared_ptr<Buffer>>(buffer_));
-        } else {
-            // data of this segment is a view, but the move data is moved
-            buffer_ = std::move(std::get<std::shared_ptr<Buffer>>(that.buffer_));
-        }
-    }
-    std::unique_ptr<google::protobuf::Arena> arena_ = std::make_unique<google::protobuf::Arena>();
-    arcticdb::proto::encoding::SegmentHeader* header_ = nullptr;
+    Segment(SegmentHeader&& header, std::shared_ptr<Buffer> buffer, std::shared_ptr<SegmentDescriptorImpl> data,
+            std::shared_ptr<FieldCollection> fields, StreamId stream_id) :
+        header_(std::move(header)),
+        buffer_(std::move(buffer)),
+        desc_(std::move(data), std::move(fields), std::move(stream_id)) {}
+
+    Segment(SegmentHeader&& header, VariantBuffer&& buffer, StreamDescriptor&& desc,
+            const std::optional<size_t>& size) :
+        header_(std::move(header)),
+        buffer_(std::move(buffer)),
+        desc_(std::move(desc)),
+        size_(size) {}
+
+    std::tuple<uint8_t*, size_t, std::unique_ptr<Buffer>> serialize_v1_header_to_buffer(size_t total_hdr_size);
+    std::pair<uint8_t*, size_t> serialize_v1_header_in_place(size_t total_header_size);
+    std::tuple<uint8_t*, size_t, std::unique_ptr<Buffer>> serialize_header_v1();
+    std::pair<uint8_t*, size_t> serialize_header_v2(size_t expected_bytes);
+    size_t write_binary_header(uint8_t* dst) const;
+
+    SegmentHeader header_;
     VariantBuffer buffer_;
+    StreamDescriptor desc_;
+    std::any keepalive_;
+    std::unique_ptr<arcticdb::proto::encoding::SegmentHeader> proto_;
+    size_t proto_size_ = 0UL;
+    std::optional<size_t> size_;
 };
 
-} //namespace arcticdb
+} // namespace arcticdb
+
+namespace fmt {
+template<>
+struct formatter<arcticdb::EncodingVersion> {
+    template<typename ParseContext>
+    constexpr auto parse(ParseContext& ctx) {
+        return ctx.begin();
+    }
+
+    template<typename FormatContext>
+    auto format(arcticdb::EncodingVersion version, FormatContext& ctx) const {
+        char c = 'U';
+        switch (version) {
+        case arcticdb::EncodingVersion::V1:
+            c = '1';
+            break;
+        case arcticdb::EncodingVersion::V2:
+            c = '2';
+            break;
+        default:
+            break;
+        }
+        return fmt::format_to(ctx.out(), "{:c}", c);
+    }
+};
+
+} // namespace fmt

@@ -1,3 +1,10 @@
+/*
+Copyright 2026 Man Group Operations Limited
+
+Use of this software is governed by the Business Source License 1.1 included in the file licenses/BSL.txt.
+
+As of the Change Date specified in that file, in accordance with the Business Source License, use of this software will be governed by the Apache License, version 2.0.
+*/
 syntax = "proto3";
 
 package arcticc.pb2.storage_pb2;
@@ -47,7 +54,8 @@ message VersionStoreConfig {
         bool de_duplication = 8;
         bool dynamic_strings = 9;
         bool recursive_normalizers = 10;
-        bool pickle_on_failure = 11;
+        reserved 11;
+        reserved "pickle_on_failure";
         bool use_tombstones = 12;
         bool delayed_deletes = 13;
         bool allow_sparse = 50;
@@ -57,8 +65,11 @@ message VersionStoreConfig {
         bool set_tz = 54;
         bool ignore_sort_order = 55;
         bool fast_tombstone_all = 56;
+        // If this is set to false the will be no column slicing when dynamic schema is on
+        // Even if there are hundreds of thousands of columns the row slice will contain all of them
         bool bucketize_dynamic = 57;
         uint32 max_num_buckets = 58;
+        bool empty_types = 59;
 
         message SyncDisabled {
             bool enabled = 1;
@@ -101,6 +112,10 @@ message VersionStoreConfig {
     message StorageFailureSimulator {
         double write_failure_prob = 40;
         double read_failure_prob = 41;
+        bool give_s3_slowdown_error_in_iter = 42;
+        double write_slowdown_prob = 43;
+        uint32 slow_down_min_ms = 44;
+        uint32 slow_down_max_ms = 45;
     }
 
     StorageFailureSimulator failure_sim = 6;
@@ -110,6 +125,7 @@ message VersionStoreConfig {
 
     EventLoggerConfig event_logger_config = 9;
     bool storage_fallthrough = 10;
+    uint32 encoding_version = 11;
 }
 
 message ReadPermissions {

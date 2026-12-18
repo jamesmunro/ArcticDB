@@ -1,212 +1,45 @@
-/* Copyright 2023 Man Group Operations Limited
+/* Copyright 2026 Man Group Operations Limited
  *
  * Use of this software is governed by the Business Source License 1.1 included in the file licenses/BSL.txt.
  *
- * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software will be governed by the Apache License, version 2.0.
+ * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software
+ * will be governed by the Apache License, version 2.0.
  */
-
 #include <arcticdb/codec/codec.hpp>
+#include <arcticdb/column_store/string_pool.hpp>
 #include <arcticdb/stream/protobuf_mappings.hpp>
 #include <arcticdb/entity/performance_tracing.hpp>
-#include <arcticdb/storage/common.hpp>
-#include <arcticdb/util/configs_map.hpp>
-
-#include <string>
-#include <google/protobuf/io/zero_copy_stream_impl.h>
+#include <arcticdb/entity/protobuf_mappings.hpp>
+#include <arcticdb/codec/encoded_field.hpp>
+#include <arcticdb/codec/encoded_field_collection.hpp>
+#include <arcticdb/entity/stream_descriptor.hpp>
+#include <arcticdb/codec/encode_common.hpp>
+#include <arcticdb/codec/segment_identifier.hpp>
 
 namespace arcticdb {
 
-std::pair<size_t, size_t> ColumnEncoder::max_compressed_size(
-        const arcticdb::proto::encoding::VariantCodec &codec_opts,
-        ColumnData &column_data) {
-    return column_data.type().visit_tag([&codec_opts, &column_data](auto type_desc_tag) {
-        size_t max_compressed_bytes = 0;
-        size_t uncompressed_bytes = 0;
-        using TDT = decltype(type_desc_tag);
-        using Encoder = BlockEncoder<TDT>;
-        ARCTICDB_TRACE(log::codec(), "Column data has {} blocks", column_data.num_blocks());
+constexpr static TypeDescriptor metadata_type_desc() { return TypeDescriptor{DataType::UINT8, Dimension::Dim1}; }
 
-        while (auto block = column_data.next<TDT>()) {
-            const auto nbytes = block.value().nbytes();
-            util::check(nbytes, "Zero-sized block");
-            uncompressed_bytes += nbytes;
-            max_compressed_bytes += Encoder::max_compressed_size(codec_opts, block.value());
-        }
-
-        if (column_data.bit_vector() != nullptr && column_data.bit_vector()->count() > 0)   {
-            bm::serializer<util::BitMagic>::statistics_type stat{};
-            column_data.bit_vector()->calc_stat(&stat);
-            uncompressed_bytes += stat.memory_used;
-            max_compressed_bytes += stat.max_serialize_mem;
-        }
-        return std::make_pair(uncompressed_bytes, max_compressed_bytes);
-    });
+SizeResult max_compressed_size_dispatch(
+        const SegmentInMemory& in_mem_seg, const arcticdb::proto::encoding::VariantCodec& codec_opts,
+        EncodingVersion encoding_version
+) {
+    if (encoding_version == EncodingVersion::V2) {
+        return max_compressed_size_v2(in_mem_seg, codec_opts);
+    } else {
+        return max_compressed_size_v1(in_mem_seg, codec_opts);
+    }
 }
 
-void ColumnEncoder::encode(
-    const arcticdb::proto::encoding::VariantCodec &codec_opts,
-    ColumnData &column_data,
-    arcticdb::proto::encoding::EncodedField &field,
-    Buffer &out,
-    std::ptrdiff_t &pos) {
-    column_data.type().visit_tag([&codec_opts, &column_data, &field, &out, &pos](auto type_desc_tag) {
-        using TDT = decltype(type_desc_tag);
-        using Encoder = BlockEncoder<TDT>;
-        ARCTICDB_TRACE(log::codec(), "Column data has {} blocks", column_data.num_blocks());
-
-        while (auto block = column_data.next<TDT>()) {
-            util::check(block.value().nbytes(), "Zero-sized block");
-            Encoder::encode(codec_opts, block.value(), field, out, pos);
-        }
-
-        if (column_data.bit_vector() != nullptr && column_data.bit_vector()->count() > 0)   {
-            ARCTICDB_DEBUG(log::codec(), "Sparse map count = {} pos = {}", column_data.bit_vector()->count(), pos);
-            auto sparse_bm_bytes = encode_bitmap(*column_data.bit_vector(), out, pos);
-            field.mutable_ndarray()->set_sparse_map_bytes(static_cast<int>(sparse_bm_bytes));
-        }
-    });
-}
-
-constexpr TypeDescriptor metadata_type_desc() {
-    return TypeDescriptor{
-        DataType::UINT8, Dimension::Dim1
-    };
-}
-
-std::pair<size_t, size_t> max_compressed_size(const SegmentInMemory &in_mem_seg, const arcticdb::proto::encoding::VariantCodec &codec_opts) {
-    /*
-     * This takes an in memory segment with all the metadata, column tensors etc, loops through each column
-     * and based on the type of the column, calls the typed block encoder for that column.
-     */
-    ARCTICDB_SAMPLE(GetSegmentCompressedSize, 0)
-    size_t max_compressed_bytes = 0;
-    size_t uncompressed_bytes = 0;
-
-    using BytesTypeDescriptorTag = TypeDescriptorTag<DataTypeTag<DataType::UINT8>, DimensionTag<Dimension::Dim1>>;
-    using BytesEncoder = BlockEncoder<BytesTypeDescriptorTag>;
-    if (in_mem_seg.metadata()) {
-        auto metadata_bytes = static_cast<shape_t>(in_mem_seg.metadata()->ByteSizeLong());
-        uncompressed_bytes += metadata_bytes;
-        max_compressed_bytes += BytesEncoder::max_compressed_size(codec_opts, TypedBlockData<BytesTypeDescriptorTag>(metadata_bytes, &metadata_bytes));
-        shape_t shapes_bytes = sizeof(shape_t);
-        uncompressed_bytes += shapes_bytes;
-        max_compressed_bytes += BytesEncoder::max_compressed_size(codec_opts, TypedBlockData<BytesTypeDescriptorTag>(shapes_bytes, &shapes_bytes));
-        ARCTICDB_TRACE(log::codec(), "Metadata requires {} max_compressed_bytes", max_compressed_bytes);
+Segment encode_dispatch(
+        SegmentInMemory&& in_mem_seg, const arcticdb::proto::encoding::VariantCodec& codec_opts,
+        EncodingVersion encoding_version
+) {
+    if (encoding_version == EncodingVersion::V2) {
+        return encode_v2(std::move(in_mem_seg), codec_opts);
+    } else {
+        return encode_v1(std::move(in_mem_seg), codec_opts);
     }
-
-    ColumnEncoder encoder;
-    if(in_mem_seg.row_count() > 0) {
-        for (std::size_t c = 0; c < in_mem_seg.num_columns(); ++c) {
-            auto col = in_mem_seg.column_data(c);
-            arcticdb::proto::encoding::VariantCodec codec;
-            codec.CopyFrom(codec_opts);
-            const auto [uncompressed, required] = encoder.max_compressed_size(codec_opts, col);
-            uncompressed_bytes += uncompressed;
-            max_compressed_bytes += required;
-            ARCTICDB_TRACE(log::codec(), "Column {} requires {} max_compressed_bytes, total {}", c, required, max_compressed_bytes);
-        }
-        if (in_mem_seg.has_string_pool()) {
-            auto col = in_mem_seg.string_pool_data();
-            arcticdb::proto::encoding::VariantCodec codec;
-            codec.CopyFrom(codec_opts);
-            const auto [uncompressed, required] = encoder.max_compressed_size(codec_opts, col);
-            uncompressed_bytes += uncompressed;
-            max_compressed_bytes += required;
-            ARCTICDB_TRACE(log::codec(), "String pool requires {} max_compressed_bytes, total {}", required, max_compressed_bytes);
-        }
-    }
-    ARCTICDB_TRACE(log::codec(), "Max compressed size {}", max_compressed_bytes);
-    return std::make_pair(uncompressed_bytes, max_compressed_bytes);
-}
-
-Segment encode(SegmentInMemory&& s, const arcticdb::proto::encoding::VariantCodec &codec_opts) {
-    /*
-     * This takes an in memory segment with all the metadata, column tensors etc, loops through each column
-     * and based on the type of the column, calls the typed block encoder for that column.
-     */
-    ARCTICDB_SAMPLE(EncodeSegment, 0)
-    auto in_mem_seg = std::move(s);
-    auto arena = std::make_unique<google::protobuf::Arena>();
-    auto segment_header = google::protobuf::Arena::CreateMessage<arcticdb::proto::encoding::SegmentHeader>(arena.get());
-    *segment_header->mutable_stream_descriptor() = std::move(in_mem_seg.descriptor().mutable_proto());
-    segment_header->set_compacted(in_mem_seg.compacted());
-    std::ptrdiff_t pos = 0;
-    static auto block_to_header_ratio = ConfigsMap::instance()->get_int("Codec.EstimatedHeaderRatio", 75);
-    const auto preamble = in_mem_seg.num_blocks() * block_to_header_ratio;
-    auto [uncompressed_size, body_size] = max_compressed_size(in_mem_seg, codec_opts);
-    ARCTICDB_TRACE(log::codec(), "Estimated max buffer requirement: {}", body_size);
-    auto out_buffer = std::make_shared<Buffer>(body_size, preamble);
-    ColumnEncoder encoder;
-
-    ARCTICDB_TRACE(log::codec(), "Encoding descriptor: {}", segment_header->stream_descriptor().DebugString());
-    auto *tsd = segment_header->mutable_stream_descriptor();
-    tsd->set_in_bytes(uncompressed_size);
-
-    if (in_mem_seg.metadata()) {
-        const auto bytes_count = static_cast<shape_t>(in_mem_seg.metadata()->ByteSizeLong());
-        ARCTICDB_TRACE(log::codec(), "Encoding {} bytes of metadata", bytes_count);
-        auto *encoded_field = segment_header->mutable_metadata_field();
-        arcticdb::proto::encoding::VariantCodec codec;
-        codec.CopyFrom(codec_opts);
-
-        constexpr int max_stack_alloc = 1 << 11;
-        bool malloced{false};
-        uint8_t* meta_ptr{nullptr};
-        if(bytes_count > max_stack_alloc) {
-            meta_ptr = reinterpret_cast<uint8_t*>(malloc(bytes_count));
-            malloced = true;
-        } else {
-            meta_ptr = reinterpret_cast<uint8_t*>(alloca(bytes_count));
-        }
-        ChunkedBuffer meta_buffer;
-        meta_buffer.add_external_block(meta_ptr, bytes_count, 0u);
-        google::protobuf::io::ArrayOutputStream aos(&meta_buffer[0], static_cast<int>(bytes_count));
-        in_mem_seg.metadata()->SerializeToZeroCopyStream(&aos);
-
-        using BytesTypeDescriptorTag = TypeDescriptorTag<DataTypeTag<DataType::UINT8>, DimensionTag<Dimension::Dim1>>;
-        using BytesEncoder = BlockEncoder<BytesTypeDescriptorTag>;
-        auto typed_block = TypedBlockData<BytesTypeDescriptorTag>(
-            meta_buffer.data(),
-            &bytes_count,
-            bytes_count,
-            1u,
-            meta_buffer.block_and_offset(0).block_);
-
-        BytesEncoder::encode(codec_opts, typed_block, *encoded_field, *out_buffer, pos);
-        ARCTICDB_DEBUG(log::codec(), "Encoded metadata to position {}", pos);
-        if(malloced)
-            free(meta_ptr);
-    }
-
-    if(in_mem_seg.row_count() > 0) {
-        ARCTICDB_TRACE(log::codec(), "Encoding fields");
-        for (std::size_t c = 0; c < in_mem_seg.num_columns(); ++c) {
-            auto col = in_mem_seg.column_data(c);
-            arcticdb::proto::encoding::VariantCodec codec;
-            codec.CopyFrom(codec_opts);
-            auto *encoded_field = segment_header->mutable_fields()->Add();
-            encoder.encode(codec_opts, col, *encoded_field, *out_buffer, pos);
-            ARCTICDB_TRACE(log::codec(), "Encoded column {}: ({}) to position {}", c, segment_header->stream_descriptor().fields(c).name(), pos);
-        }
-        if (in_mem_seg.has_string_pool()) {
-            ARCTICDB_TRACE(log::codec(), "Encoding string pool to position {}", pos);
-            auto *encoded_field = segment_header->mutable_string_pool_field();
-            auto col = in_mem_seg.string_pool_data();
-            arcticdb::proto::encoding::VariantCodec codec;
-            codec.CopyFrom(codec_opts);
-            encoder.encode(codec_opts, col, *encoded_field, *out_buffer, pos);
-            ARCTICDB_TRACE(log::codec(), "Encoded string pool to position {}", pos);
-        }
-    }
-    ARCTICDB_DEBUG(log::codec(), "Setting buffer bytes to {}", pos);
-    out_buffer->set_bytes(pos);
-    tsd->set_out_bytes(pos);
-    ARCTICDB_DEBUG(log::codec(), "Encoded header: {}", tsd->DebugString());
-
-    ARCTICDB_DEBUG(log::codec(), "Block count {} header size {} ratio {}",
-        in_mem_seg.num_blocks(), segment_header->ByteSizeLong(),
-        in_mem_seg.num_blocks() ? segment_header->ByteSizeLong() / in_mem_seg.num_blocks() : 0);
-    return {std::move(arena), segment_header, std::move(out_buffer)};
 }
 
 namespace {
@@ -214,12 +47,12 @@ class MetaBuffer {
   public:
     MetaBuffer() = default;
 
-    shape_t *allocate_shapes(std::size_t bytes) {
+    shape_t* allocate_shapes(std::size_t bytes) {
         util::check_arg(bytes == 8, "expected exactly one shape, actual {}", bytes / sizeof(shape_t));
         return &shape_;
     }
 
-    uint8_t *allocate_data(std::size_t bytes) {
+    uint8_t* allocate_data(std::size_t bytes) {
         buff_.ensure(bytes);
         return buff_.data();
     }
@@ -232,133 +65,574 @@ class MetaBuffer {
         // Not used
     }
 
-    void set_allow_sparse(bool) const {
+    void set_allow_sparse(Sparsity) const {
         // Not used
     }
 
     [[nodiscard]] const Buffer& buffer() const { return buff_; }
 
+    Buffer&& detach_buffer() { return std::move(buff_); }
+
   private:
     Buffer buff_;
     shape_t shape_ = 0;
 };
-}
+} // namespace
 
-size_t encode_bitmap(const util::BitMagic &sparse_map, Buffer &out, std::ptrdiff_t &pos) {
-    ARCTICDB_DEBUG(log::version(), "Encoding sparse map of count: {}", sparse_map.count());
-    bm::serializer<bm::bvector<> > bvs;
-    bm::serializer<bm::bvector<> >::buffer sbuf;
-    bvs.serialize(sparse_map, sbuf);
-    auto sz = sbuf.size();
-    auto total_sz = sz + sizeof(util::BitMagicStart) + sizeof(util::BitMagicEnd);
-    out.assert_size(pos + total_sz);
-
-    uint8_t* target = out.data() + pos;
-    util::write_magic<util::BitMagicStart>(target);
-    std::memcpy(target, sbuf.data(), sz);
-    target += sz;
-    util::write_magic<util::BitMagicEnd>(target);
-    pos = pos + static_cast<ptrdiff_t>(total_sz);
-    return total_sz;
-}
-
-std::optional<google::protobuf::Any> decode_metadata(const Segment &segment) {
-    auto &hdr = segment.header();
-    if (!hdr.has_metadata_field())
-        return std::nullopt;
-
-    auto meta_type_desc = metadata_type_desc();
-    MetaBuffer meta_buf;
-    std::optional<util::BitMagic> bv;
-    decode(meta_type_desc, hdr.metadata_field(), segment.buffer().data(), meta_buf, bv);
-    google::protobuf::io::ArrayInputStream ais(meta_buf.buffer().data(),
-                                               static_cast<int>(meta_buf.buffer().bytes()));
-
-    google::protobuf::Any any;
-    auto success = any.ParseFromZeroCopyStream(&ais);
-    util::check(success, "Failed to parse metadata field in decode_metadata");
-    return std::make_optional(std::move(any));
-}
-
-void decode(const Segment& segment,
-            const arcticdb::proto::encoding::SegmentHeader& hdr,
-            SegmentInMemory& res,
-            const StreamDescriptor::Proto& desc)
-{
-    ARCTICDB_SAMPLE(DecodeSegment, 0)
-    const uint8_t* data = segment.buffer().data();
-    util::check(data != nullptr, "Got null data ptr from segment");
-    const uint8_t* begin = data;
-    const uint8_t* end = begin + segment.buffer().bytes();
+static std::optional<google::protobuf::Any> decode_metadata(
+        const SegmentHeader& hdr, const uint8_t*& data, const uint8_t* begin ARCTICDB_UNUSED
+) {
     if (hdr.has_metadata_field()) {
+        hdr.metadata_field().validate();
         auto meta_type_desc = metadata_type_desc();
-
         MetaBuffer meta_buf;
         std::optional<util::BitMagic> bv;
-        data += decode(meta_type_desc, hdr.metadata_field(), data, meta_buf, bv);
-        ARCTICDB_TRACE(log::codec(), "Decoded metadata to position {}", data-begin);
-        google::protobuf::io::ArrayInputStream ais(meta_buf.buffer().data(),
-                                                   static_cast<int>(meta_buf.buffer().bytes()));
+        ARCTICDB_DEBUG(log::codec(), "Decoding metadata at position {}: {}", data - begin, dump_bytes(data, 10));
+        data += decode_ndarray(
+                meta_type_desc, hdr.metadata_field().ndarray(), data, meta_buf, bv, hdr.encoding_version()
+        );
+        ARCTICDB_TRACE(log::codec(), "Decoded metadata to position {}", data - begin);
+        google::protobuf::io::ArrayInputStream ais(
+                meta_buf.buffer().data(), static_cast<int>(meta_buf.buffer().bytes())
+        );
         google::protobuf::Any any;
         auto success = any.ParseFromZeroCopyStream(&ais);
-        util::check(success, "Failed to parse metadata field in decode");
-        res.set_metadata(std::move(any));
-    }
-    if (data!=end) {
-        const auto fields_size = desc.fields().size();
-        util::check(fields_size == hdr.fields_size(), "Mismatch between descriptor and header field size: {} != {}", fields_size, hdr.fields_size());
-        const auto start_row = res.row_count();
-
-        const auto seg_row_count = fields_size ? ssize_t(hdr.fields(0).ndarray().items_count()) : 0LL;
-        res.init_column_map();
-
-        for (std::size_t i = 0; i < static_cast<size_t>(fields_size); ++i) {
-            const auto& field = hdr.fields(static_cast<int>(i));
-            const auto& field_name = desc.fields(i).name();
-            util::check(data!=end, "Reached end of input block with {} fields to decode", fields_size-i);
-            if(auto col_index = res.column_index(field_name)) {
-                auto& col = res.column(static_cast<position_t>(*col_index));
-                data += decode(type_desc_from_proto(res.field(*col_index).type_desc()), field, data, col, col.opt_sparse_map());
-
-            } else
-                data += encoding_size::compressed_size(field);
-
-            ARCTICDB_TRACE(log::codec(), "Decoded column {} to position {}", i, data-begin);
-        }
-
-        if (hdr.has_string_pool_field()) {
-            ARCTICDB_TRACE(log::codec(), "Decoding string pool");
-            util::check(data!=end, "Reached end of input block with string pool fields to decode");
-            std::optional<util::BitMagic> bv;
-            data += decode(SegmentInMemory::string_pool_descriptor().type_desc(),
-                           hdr.string_pool_field(),
-                           data,
-                           res.string_pool(),
-                           bv);
-
-            ARCTICDB_TRACE(log::codec(), "Decoded string pool to position {}", data-begin);
-        }
-
-        res.set_row_data(static_cast<ssize_t>(start_row + seg_row_count-1));
-        res.set_compacted(segment.header().compacted());
-        auto is_sparse = res.is_sparse();
-        if(is_sparse)
-            log::version().debug("Brooop");
+        util::check(success, "Failed to parse metadata field in decode_metadata");
+        return std::make_optional(std::move(any));
+    } else {
+        return std::nullopt;
     }
 }
 
-SegmentInMemory decode(Segment&& s) {
-    auto segment = std::move(s);
-    auto &hdr = segment.header();
-    ARCTICDB_TRACE(log::codec(), "Decoding descriptor: {}", segment.header().stream_descriptor().DebugString());
-    StreamDescriptor descriptor(std::move(*segment.header().mutable_stream_descriptor()));
+static void decode_metadata(
+        const SegmentHeader& hdr, const uint8_t*& data, const uint8_t* begin ARCTICDB_UNUSED, SegmentInMemory& res
+) {
+    auto maybe_any = decode_metadata(hdr, data, begin);
+    if (maybe_any) {
+        ARCTICDB_TRACE(log::version(), "Found metadata on segment");
+        res.set_metadata(std::move(*maybe_any));
+    } else {
+        ARCTICDB_TRACE(log::version(), "No metadata on segment");
+    }
+}
 
+std::optional<google::protobuf::Any> decode_metadata_from_segment(const Segment& segment) {
+    auto& hdr = segment.header();
+    const uint8_t* data = segment.buffer().data();
+
+    const auto begin = data;
+    if (const auto has_magic_numbers = EncodingVersion(hdr.encoding_version()) == EncodingVersion::V2;
+        has_magic_numbers)
+        util::check_magic<MetadataMagic>(data);
+
+    return decode_metadata(hdr, data, begin);
+}
+
+EncodedFieldCollection decode_encoded_fields(
+        const SegmentHeader& hdr, const uint8_t* data, const uint8_t* begin ARCTICDB_UNUSED
+) {
+    ARCTICDB_TRACE(log::codec(), "Decoding encoded fields");
+
+    util::check(
+            hdr.has_column_fields() && hdr.column_fields().has_ndarray(),
+            "Expected encoded field description to be set in header"
+    );
+    std::optional<util::BitMagic> bv;
+    const auto uncompressed_size = encoding_sizes::uncompressed_size(hdr.column_fields());
+    constexpr auto type_desc = encoded_fields_type_desc();
+    Column encoded_column(type_desc, uncompressed_size, AllocationType::DYNAMIC, Sparsity::NOT_PERMITTED);
+    decode_ndarray(type_desc, hdr.column_fields().ndarray(), data, encoded_column, bv, hdr.encoding_version());
+
+    ARCTICDB_TRACE(log::codec(), "Decoded encoded fields at position {}", data - begin);
+    return {std::move(encoded_column.release_buffer()), std::move(encoded_column.release_shapes())};
+}
+
+static std::shared_ptr<arcticdb::proto::descriptors::FrameMetadata> extract_frame_metadata(SegmentInMemory& res) {
+    auto output = std::make_shared<arcticdb::proto::descriptors::FrameMetadata>();
+    util::check(res.has_metadata(), "Cannot extract frame metadata as it is null");
+    res.metadata()->UnpackTo(output.get());
+    return output;
+}
+
+static FrameDescriptorImpl read_frame_descriptor(const uint8_t*& data) {
+    auto* frame_descriptor = reinterpret_cast<const FrameDescriptorImpl*>(data);
+    data += sizeof(FrameDescriptorImpl);
+    return *frame_descriptor;
+}
+
+SegmentDescriptorImpl read_segment_descriptor(const uint8_t*& data) {
+    util::check_magic<SegmentDescriptorMagic>(data);
+    auto* frame_descriptor = reinterpret_cast<const SegmentDescriptorImpl*>(data);
+    data += sizeof(SegmentDescriptorImpl);
+    return *frame_descriptor;
+}
+
+static std::shared_ptr<FieldCollection> decode_index_fields(
+        const SegmentHeader& hdr, const uint8_t*& data, const uint8_t* begin ARCTICDB_UNUSED, const uint8_t* end
+) {
+    auto fields = std::make_shared<FieldCollection>();
+    if (hdr.has_index_descriptor_field() && hdr.index_descriptor_field().has_ndarray()) {
+        ARCTICDB_TRACE(log::codec(), "Decoding index fields");
+        util::check(data != end, "Reached end of input block with index descriptor fields to decode");
+        std::optional<util::BitMagic> bv;
+
+        data += decode_ndarray(
+                FieldCollection::type(),
+                hdr.index_descriptor_field().ndarray(),
+                data,
+                *fields,
+                bv,
+                hdr.encoding_version()
+        );
+
+        ARCTICDB_TRACE(log::codec(), "Decoded index descriptor to position {}", data - begin);
+    }
+    fields->regenerate_offsets();
+    return fields;
+}
+
+namespace {
+inline arcticdb::proto::descriptors::TimeSeriesDescriptor timeseries_descriptor_from_any(
+        const google::protobuf::Any& any
+) {
+    arcticdb::proto::descriptors::TimeSeriesDescriptor tsd;
+    any.UnpackTo(&tsd);
+    return tsd;
+}
+
+inline arcticdb::proto::descriptors::FrameMetadata frame_metadata_from_any(const google::protobuf::Any& any) {
+    arcticdb::proto::descriptors::FrameMetadata frame_meta;
+    any.UnpackTo(&frame_meta);
+    return frame_meta;
+}
+} // namespace
+
+static TimeseriesDescriptor unpack_timeseries_descriptor_from_proto(
+        const google::protobuf::Any& any, const StreamDescriptor& stream_desc, bool is_decoding_incompletes
+) {
+
+    auto tsd = timeseries_descriptor_from_any(any);
+    if (is_decoding_incompletes) {
+        // Prefer the stream descriptor on the segment header for incompletes.
+        // See PR #1647.
+        arcticc::pb2::descriptors_pb2::StreamDescriptor desc_proto;
+        copy_stream_descriptor_to_proto(stream_desc, desc_proto);
+        tsd.mutable_stream_descriptor()->CopyFrom(desc_proto);
+    }
+
+    auto frame_meta = std::make_shared<arcticdb::proto::descriptors::FrameMetadata>();
+    exchange_timeseries_proto(tsd, *frame_meta);
+
+    auto segment_desc =
+            std::make_shared<SegmentDescriptorImpl>(segment_descriptor_from_proto((tsd.stream_descriptor())));
+    auto frame_desc = std::make_shared<FrameDescriptorImpl>(frame_descriptor_from_proto(tsd));
+    const auto& desc = tsd.stream_descriptor();
+    auto old_fields = std::make_shared<FieldCollection>(fields_from_proto(tsd.stream_descriptor()));
+    StreamId stream_id = desc.id_case() == desc.kNumId ? StreamId(desc.num_id()) : StreamId(desc.str_id());
+    return {frame_desc, segment_desc, frame_meta, old_fields, stream_id};
+}
+
+static std::optional<TimeseriesDescriptor> decode_timeseries_descriptor_v1(
+        const SegmentHeader& hdr, const uint8_t* data, const uint8_t* begin, const StreamDescriptor& descriptor
+) {
+    auto maybe_any = decode_metadata(hdr, data, begin);
+    if (!maybe_any)
+        return std::nullopt;
+
+    return unpack_timeseries_descriptor_from_proto(*maybe_any, descriptor, false);
+}
+
+static void skip_descriptor(const uint8_t*& data, const SegmentHeader& hdr) {
+    util::check_magic<SegmentDescriptorMagic>(data);
+    data += sizeof(SegmentDescriptor);
+    skip_identifier(data);
+    util::check_magic<DescriptorFieldsMagic>(data);
+    if (hdr.has_descriptor_field() && hdr.descriptor_field().has_ndarray())
+        data += encoding_sizes::field_compressed_size(hdr.descriptor_field());
+}
+
+static std::optional<TimeseriesDescriptor> decode_timeseries_descriptor_v2(
+        const SegmentHeader& hdr, const uint8_t* data, const uint8_t* begin, const uint8_t* end
+) {
+    util::check_magic<MetadataMagic>(data);
+
+    auto maybe_any = decode_metadata(hdr, data, begin);
+    if (!maybe_any)
+        return std::nullopt;
+
+    auto frame_meta =
+            std::make_shared<arcticdb::proto::descriptors::FrameMetadata>(frame_metadata_from_any(*maybe_any));
+
+    skip_descriptor(data, hdr);
+
+    util::check_magic<IndexMagic>(data);
+    auto frame_desc = std::make_shared<FrameDescriptorImpl>(read_frame_descriptor(data));
+    auto segment_desc = std::make_shared<SegmentDescriptorImpl>(read_segment_descriptor(data));
+    auto segment_id = read_identifier(data);
+    auto index_fields = decode_index_fields(hdr, data, begin, end);
+    return std::make_optional<TimeseriesDescriptor>(
+            frame_desc, segment_desc, frame_meta, std::move(index_fields), segment_id
+    );
+}
+
+static std::optional<TimeseriesDescriptor> decode_timeseries_descriptor(
+        const SegmentHeader& hdr, const uint8_t* data, const uint8_t* begin, const uint8_t* end,
+        const StreamDescriptor& descriptor
+) {
+    util::check(data != nullptr, "Got null data ptr from segment");
+    auto encoding_version = EncodingVersion(hdr.encoding_version());
+    if (encoding_version == EncodingVersion::V1)
+        return decode_timeseries_descriptor_v1(hdr, data, begin, descriptor);
+    else
+        return decode_timeseries_descriptor_v2(hdr, data, begin, end);
+}
+
+std::optional<TimeseriesDescriptor> decode_timeseries_descriptor(Segment& segment) {
+    const auto& hdr = segment.header();
+    const uint8_t* data = segment.buffer().data();
+
+    util::check(data != nullptr, "Got null data ptr from segment");
+    const uint8_t* begin = data;
+    const uint8_t* end = data + segment.buffer().bytes();
+
+    return decode_timeseries_descriptor(hdr, data, begin, end, segment.descriptor());
+}
+
+static std::optional<TimeseriesDescriptor> decode_timeseries_descriptor_for_incompletes(
+        const SegmentHeader& hdr, const StreamDescriptor& desc, const uint8_t* data, const uint8_t* begin,
+        const uint8_t* end
+) {
+    util::check(data != nullptr, "Got null data ptr from segment");
+    auto encoding_version = EncodingVersion(hdr.encoding_version());
+    if (encoding_version == EncodingVersion::V1) {
+        auto maybe_any = decode_metadata(hdr, data, begin);
+        if (!maybe_any)
+            return std::nullopt;
+
+        return unpack_timeseries_descriptor_from_proto(*maybe_any, desc, true);
+    } else {
+        return decode_timeseries_descriptor_v2(hdr, data, begin, end);
+    }
+}
+
+std::optional<TimeseriesDescriptor> decode_timeseries_descriptor_for_incompletes(Segment& segment) {
+    auto& hdr = segment.header();
+    const uint8_t* data = segment.buffer().data();
+
+    util::check(data != nullptr, "Got null data ptr from segment");
+    const uint8_t* begin = data;
+    const uint8_t* end = data + segment.buffer().bytes();
+
+    return decode_timeseries_descriptor_for_incompletes(hdr, segment.descriptor(), data, begin, end);
+}
+
+std::pair<std::optional<google::protobuf::Any>, StreamDescriptor> decode_metadata_and_descriptor_fields(Segment& segment
+) {
+    auto& hdr = segment.header();
+    const uint8_t* data = segment.buffer().data();
+
+    util::check(data != nullptr, "Got null data ptr from segment");
+    const uint8_t* begin = data;
+    if (EncodingVersion(hdr.encoding_version()) == EncodingVersion::V2)
+        util::check_magic<MetadataMagic>(data);
+
+    auto maybe_any = decode_metadata(hdr, data, begin);
+    if (EncodingVersion(hdr.encoding_version()) == EncodingVersion::V2)
+        skip_descriptor(data, hdr);
+
+    return std::make_pair(std::move(maybe_any), segment.descriptor());
+}
+
+static void decode_string_pool(
+        const SegmentHeader& hdr, const uint8_t*& data, const uint8_t* begin ARCTICDB_UNUSED, const uint8_t* end,
+        SegmentInMemory& res
+) {
+    if (hdr.has_string_pool_field()) {
+        ARCTICDB_TRACE(log::codec(), "Decoding string pool");
+        interval timer;
+        timer.start();
+        util::check(data != end, "Reached end of input block with string pool fields to decode");
+        std::optional<util::BitMagic> bv;
+        data += decode_ndarray(
+                string_pool_descriptor().type(),
+                hdr.string_pool_field(),
+                data,
+                res.string_pool(),
+                bv,
+                hdr.encoding_version()
+        );
+        timer.end();
+        log::codec().debug("Decoded string pool to position {} in {}s", data - begin, timer.get_results_total());
+    }
+}
+
+static ssize_t calculate_last_row(const Column& col) {
+    ssize_t last_row{0};
+    if (col.opt_sparse_map().has_value()) {
+        bm::bvector_size_type last_set_bit;
+        if (col.sparse_map().find_reverse(last_set_bit)) {
+            last_row = static_cast<ssize_t>(last_set_bit);
+        }
+    } else {
+        last_row = static_cast<ssize_t>(col.row_count()) - 1;
+    }
+    return last_row;
+}
+
+void decode_v2(const Segment& segment, const SegmentHeader& hdr, SegmentInMemory& res, const StreamDescriptor& desc) {
+    ARCTICDB_SAMPLE(DecodeSegment, 0)
+    if (segment.buffer().data() == nullptr) {
+        ARCTICDB_DEBUG(log::codec(), "Segment contains no data in decode_v2");
+        return;
+    }
+
+    const auto [begin, end] = get_segment_begin_end(segment, hdr);
+    auto encoded_fields_ptr = end;
+    auto data = begin;
+    util::check_magic<MetadataMagic>(data);
+    decode_metadata(hdr, data, begin, res);
+    skip_descriptor(data, hdr);
+
+    util::check_magic<IndexMagic>(data);
+    if (hdr.has_index_descriptor_field()) {
+        auto index_frame_descriptor = std::make_shared<FrameDescriptorImpl>(read_frame_descriptor(data));
+        auto frame_metadata = extract_frame_metadata(res);
+        auto index_segment_descriptor = std::make_shared<SegmentDescriptorImpl>(read_segment_descriptor(data));
+        auto index_segment_identifier = read_identifier(data);
+        auto index_fields = decode_index_fields(hdr, data, begin, end);
+        TimeseriesDescriptor tsd{
+                std::move(index_frame_descriptor),
+                std::move(index_segment_descriptor),
+                std::move(frame_metadata),
+                std::move(index_fields),
+                index_segment_identifier
+        };
+        res.set_timeseries_descriptor(tsd);
+        res.reset_metadata();
+    }
+
+    if (data != end) {
+        util::check(hdr.has_column_fields(), "Expected column fields in v2 encoding");
+        util::check_magic<EncodedMagic>(encoded_fields_ptr);
+        auto encoded_fields_buffer = decode_encoded_fields(hdr, encoded_fields_ptr, begin);
+        const auto fields_size = desc.fields().size();
+        const auto start_row = res.row_count();
+        EncodedFieldCollection encoded_fields(std::move(encoded_fields_buffer));
+
+        auto encoded_field = encoded_fields.begin();
+        res.init_column_map();
+
+        ssize_t seg_row_count = 0;
+        for (std::size_t i = 0; i < fields_size; ++i) {
+#ifdef DUMP_BYTES
+            log::version().debug(
+                    "{}",
+                    dump_bytes(begin, (data - begin) + encoding_sizes::field_compressed_size(*encoded_field), 100u)
+            );
+#endif
+            const auto& field_name = desc.fields(i).name();
+            util::check(data != end, "Reached end of input block with {} fields to decode", fields_size - i);
+            if (auto col_index = res.column_index(field_name)) {
+                auto& col = res.column(*col_index);
+
+                data += decode_field(
+                        res.field(*col_index).type(),
+                        *encoded_field,
+                        data,
+                        col,
+                        col.opt_sparse_map(),
+                        hdr.encoding_version()
+                );
+                col.set_statistics(encoded_field->get_statistics());
+
+                seg_row_count = std::max(seg_row_count, calculate_last_row(col));
+            } else {
+                data += encoding_sizes::field_compressed_size(*encoded_field) + sizeof(ColumnMagic);
+            }
+            ++encoded_field;
+            ARCTICDB_TRACE(log::codec(), "V2 Decoded column {} to position {}", i, data - begin);
+        }
+
+        util::check_magic<StringPoolMagic>(data);
+        decode_string_pool(hdr, data, begin, end, res);
+
+        res.set_row_data(static_cast<ssize_t>(start_row + seg_row_count));
+        res.set_compacted(segment.header().compacted());
+    }
+}
+
+void decode_v1(
+        const Segment& segment, const SegmentHeader& hdr, SegmentInMemory& res, const StreamDescriptor& desc,
+        bool is_decoding_incompletes
+) {
+    ARCTICDB_SAMPLE(DecodeSegment, 0)
+    const uint8_t* data = segment.buffer().data();
+    if (data == nullptr) {
+        ARCTICDB_DEBUG(log::codec(), "Segment contains no data in decode_v1");
+        return;
+    }
+
+    const uint8_t* begin = data;
+    const uint8_t* end = begin + segment.buffer().bytes();
+    decode_metadata(hdr, data, begin, res);
+    if (res.has_metadata() && res.metadata()->Is<arcticdb::proto::descriptors::TimeSeriesDescriptor>()) {
+        ARCTICDB_DEBUG(log::version(), "Unpacking timeseries descriptor from metadata");
+        auto tsd = unpack_timeseries_descriptor_from_proto(*res.metadata(), desc, is_decoding_incompletes);
+        res.set_timeseries_descriptor(tsd);
+        res.reset_metadata();
+    }
+
+    if (data != end) {
+        const auto fields_size = desc.fields().size();
+        const auto& column_fields = hdr.body_fields();
+        util::check(
+                fields_size == segment.fields_size(),
+                "Mismatch between descriptor and header field size: {} != {}",
+                fields_size,
+                column_fields.size()
+        );
+        const auto start_row = res.row_count();
+
+        res.init_column_map();
+
+        ssize_t seg_row_count = 0;
+        for (std::size_t i = 0; i < fields_size; ++i) {
+            const auto& field = column_fields.at(i);
+            const auto& desc_field = desc.fields(i);
+            const auto& field_name = desc_field.name();
+            util::check(
+                    data != end || is_empty_type(desc_field.type().data_type()),
+                    "Reached end of input block with {} fields to decode",
+                    fields_size - i
+            );
+            if (auto col_index = res.column_index(field_name)) {
+                auto& col = res.column(*col_index);
+                data += decode_field(
+                        res.field(*col_index).type(), field, data, col, col.opt_sparse_map(), hdr.encoding_version()
+                );
+                seg_row_count = std::max(seg_row_count, calculate_last_row(col));
+                col.set_statistics(field.get_statistics());
+                ARCTICDB_TRACE(log::codec(), "Decoded column {} to position {}", i, data - begin);
+            } else {
+                data += encoding_sizes::field_compressed_size(field);
+                ARCTICDB_TRACE(log::codec(), "Skipped column {}, at position {}", i, data - begin);
+            }
+        }
+        decode_string_pool(hdr, data, begin, end, res);
+        res.set_row_data(static_cast<ssize_t>(start_row + seg_row_count));
+        res.set_compacted(segment.header().compacted());
+    }
+}
+
+void decode_into_memory_segment(
+        const Segment& segment, SegmentHeader& hdr, SegmentInMemory& res, const StreamDescriptor& desc
+) {
+    if (EncodingVersion(segment.header().encoding_version()) == EncodingVersion::V2)
+        decode_v2(segment, hdr, res, desc);
+    else
+        decode_v1(segment, hdr, res, desc);
+}
+
+SegmentInMemory decode_segment(Segment& segment, AllocationType allocation_type) {
+    auto& hdr = segment.header();
+    ARCTICDB_TRACE(log::codec(), "Decoding descriptor: {}", segment.descriptor());
+    auto descriptor = segment.descriptor();
+    descriptor.fields().regenerate_offsets();
     ARCTICDB_TRACE(log::codec(), "Creating segment");
-    SegmentInMemory res(std::move(descriptor));
+    SegmentInMemory res(std::move(descriptor), 0, allocation_type);
     ARCTICDB_TRACE(log::codec(), "Decoding segment");
-    decode(segment, hdr, res, res.descriptor().proto());
+    decode_into_memory_segment(segment, hdr, res, res.descriptor());
     ARCTICDB_TRACE(log::codec(), "Returning segment");
     return res;
 }
 
+template<typename EncodedFieldType>
+static void hash_field(const EncodedFieldType& field, HashAccum& accum) {
+    auto& n = field.ndarray();
+    for (auto i = 0; i < n.shapes_size(); ++i) {
+        auto v = n.shapes(i).hash();
+        accum(&v);
+    }
+
+    for (auto j = 0; j < n.values_size(); ++j) {
+        auto v = n.values(j).hash();
+        accum(&v);
+    }
+}
+
+HashedValue get_segment_hash(Segment& seg) {
+    HashAccum accum;
+    const auto& fields = seg.fields_ptr();
+    if (fields && !fields->empty()) {
+        hash_buffer(fields->buffer(), accum);
+    }
+
+    const auto& hdr = seg.header();
+    if (hdr.encoding_version() == EncodingVersion::V1) {
+        // The hashes are part of the encoded fields protobuf in the v1 header, which is not
+        // ideal but needs to be maintained for consistency
+        const auto& proto = seg.generate_header_proto();
+        if (proto.has_metadata_field()) {
+            hash_field(proto.metadata_field(), accum);
+        }
+        for (int i = 0; i < proto.fields_size(); ++i) {
+            hash_field(proto.fields(i), accum);
+        }
+        if (hdr.has_string_pool_field()) {
+            hash_field(proto.string_pool_field(), accum);
+        }
+    } else {
+        const auto& header_fields = hdr.header_fields();
+        for (auto i = 0UL; i < header_fields.size(); ++i) {
+            hash_field(header_fields.at(i), accum);
+        }
+
+        const auto& body_fields = hdr.body_fields();
+        for (auto i = 0UL; i < body_fields.size(); ++i) {
+            hash_field(body_fields.at(i), accum);
+        }
+    }
+
+    return accum.digest();
+}
+
+void add_bitmagic_compressed_size(
+        const ColumnData& column_data, size_t& max_compressed_bytes, size_t& uncompressed_bytes
+) {
+    if (column_data.bit_vector() != nullptr) {
+        bm::serializer<util::BitMagic>::statistics_type stat{};
+        column_data.bit_vector()->calc_stat(&stat);
+        uncompressed_bytes += stat.memory_used;
+        max_compressed_bytes += stat.max_serialize_mem + util::combined_bit_magic_delimiters_size();
+    }
+}
+
+/// @brief Write the sparse map to the out buffer
+/// Bitmagic achieves the theoretical best compression for booleans. Adding additional encoding (lz4, zstd, etc...)
+/// will not improve anything and in fact it might worsen the encoding.
+[[nodiscard]] static size_t encode_bitmap(const util::BitMagic& sparse_map, Buffer& out, std::ptrdiff_t& pos) {
+    ARCTICDB_DEBUG(log::version(), "Encoding sparse map of count: {}", sparse_map.count());
+    bm::serializer<bm::bvector<>> bvs; // TODO: It is inefficient to create the serializer every time.
+    bm::bvector<>::statistics st;
+    sparse_map.calc_stat(&st);
+    auto total_max_size = st.max_serialize_mem + util::combined_bit_magic_delimiters_size();
+    out.assert_size(pos + total_max_size);
+    uint8_t* target = out.data() + pos;
+    util::write_magic<util::BitMagicStart>(target);
+    auto sz = bvs.serialize(sparse_map, target, st.max_serialize_mem);
+    target += sz;
+    util::write_magic<util::BitMagicEnd>(target);
+    auto total_sz = sz + util::combined_bit_magic_delimiters_size();
+    pos = pos + static_cast<ptrdiff_t>(total_sz);
+    return total_sz;
+}
+
+void encode_sparse_map(ColumnData& column_data, EncodedFieldImpl& field, Buffer& out, std::ptrdiff_t& pos) {
+    if (column_data.bit_vector() != nullptr) {
+        util::check(!is_empty_type(column_data.type().data_type()), "Empty typed columns should not have sparse maps");
+        ARCTICDB_DEBUG(log::codec(), "Sparse map count = {} pos = {}", column_data.bit_vector()->count(), pos);
+        const size_t sparse_bm_bytes = encode_bitmap(*column_data.bit_vector(), out, pos);
+        field.mutable_ndarray()->set_sparse_map_bytes(static_cast<int>(sparse_bm_bytes));
+    }
+}
 } // namespace arcticdb

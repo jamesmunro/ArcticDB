@@ -1,8 +1,9 @@
-/* Copyright 2023 Man Group Operations Limited
+/* Copyright 2026 Man Group Operations Limited
  *
  * Use of this software is governed by the Business Source License 1.1 included in the file licenses/BSL.txt.
  *
- * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software will be governed by the Apache License, version 2.0.
+ * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software
+ * will be governed by the Apache License, version 2.0.
  */
 
 #include <gtest/gtest.h>
@@ -14,18 +15,13 @@
 #include <arcticdb/storage/config_resolvers.hpp>
 #include <arcticdb/util/pb_util.hpp>
 #include <arcticdb/util/test/config_common.hpp>
-#include "folly/Range.h"
 
-#include <unordered_map>
 #include <vector>
-#include <type_traits>
 
 namespace ac = arcticdb;
 namespace as = arcticdb::storage;
-namespace asl = arcticdb::storage::lmdb;
 
 TEST(TestStorageFactory, LmdbLookup) {
-    namespace pbs = arcticdb::proto::storage;
     as::EnvironmentName environment_name{"research"};
     as::StorageName storage_name("lmdb_local");
     as::LibraryPath library_path{"a", "b"};
@@ -48,7 +44,7 @@ TEST(TestStorageFactory, LmdbLookup) {
     ASSERT_EQ(storage.first.value, "lmdb_local");
     arcticdb::proto::lmdb_storage::Config config;
     storage.second.config().UnpackTo(&config);
-    ASSERT_EQ(config.path(), "./"); //bit non-standard
+    ASSERT_EQ(config.path(), "./"); // bit non-standard
 }
 
 TEST(TestStorageFactory, LibraryIndex) {
@@ -66,8 +62,7 @@ TEST(TestStorageFactory, LibraryIndex) {
     std::vector<ac::storage::LibraryPath> expected{l};
     ASSERT_EQ(expected, library_index.list_libraries("a"));
     as::UserAuth au{"abc"};
-    auto lib = library_index.get_library(l, as::OpenMode::WRITE, au);
+    auto lib = library_index.get_library(l, as::OpenMode::WRITE, au, as::NativeVariantStorage());
     ASSERT_EQ(l, lib->library_path());
     ASSERT_EQ(as::OpenMode::WRITE, lib->open_mode());
 }
-

@@ -1,8 +1,9 @@
-/* Copyright 2023 Man Group Operations Limited
+/* Copyright 2026 Man Group Operations Limited
  *
  * Use of this software is governed by the Business Source License 1.1 included in the file licenses/BSL.txt.
  *
- * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software will be governed by the Apache License, version 2.0.
+ * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software
+ * will be governed by the Apache License, version 2.0.
  */
 
 #pragma once
@@ -40,11 +41,13 @@ struct PreDeleteChecks {
      * For example, certain callers to delete_tree() already performed some of the checks above, so can disable the
      * corresponding flags and put the results here.
      */
-    std::unordered_set<IndexTypeKey> could_share_data {};
+    std::unordered_set<IndexTypeKey> could_share_data{};
 
     LoadType calc_load_type() const {
-        if (prev_version) return LoadType::LOAD_ALL;
-        if (version_visible | next_version) return LoadType::LOAD_DOWNTO;
+        if (prev_version)
+            return LoadType::ALL;
+        if (version_visible | next_version)
+            return LoadType::DOWNTO;
         return LoadType::NOT_LOADED;
     }
 };
@@ -52,11 +55,12 @@ struct PreDeleteChecks {
 static const PreDeleteChecks default_pre_delete_checks;
 
 /**
- * Output from tombstone_version() with additional fields on top of PreDeleteChecks. Safe to be sliced to the latter.
+ * Output from tombstone_versions() with additional fields on top of PreDeleteChecks. Safe to be sliced to the latter.
  */
 struct TombstoneVersionResult : PreDeleteChecks {
-    explicit TombstoneVersionResult(bool entry_already_scanned) :
-        PreDeleteChecks{true, entry_already_scanned, entry_already_scanned, entry_already_scanned, {}} {}
+    explicit TombstoneVersionResult(bool entry_already_scanned, StreamId symbol = "") :
+        PreDeleteChecks{true, entry_already_scanned, entry_already_scanned, entry_already_scanned, {}},
+        symbol(symbol) {}
 
     /**
      * The index key that just got tombstoned, if any.
@@ -65,17 +69,26 @@ struct TombstoneVersionResult : PreDeleteChecks {
     /**
      * If the tombstoning of this version caused the entire symbol to disappear.
      */
-    bool no_undeleted_left;
+    bool no_undeleted_left = false;
+    /**
+     * The most recent version written to the version list
+     */
+    VersionId latest_version_ = 0;
+
+    /**
+     * The symbol that was tombstoned
+     */
+    StreamId symbol;
 };
 
 /**
- * Output from [batch_]get_latest_undeleted_version_and_next_version_id. Contains info needed for writing operations
- * that depend on a previous live version existing:
- *  - update (with upsert false)
- *  - append (with upsert false)
- *  - batch_append (doesn't currently support upsert)
- *  - write_metadata
- *  - batch_write_metadata
+ * Output from [batch_]get_next_version_id_and_optionally_latest_undeleted_version[_async]. Contains info needed for
+ * modification operations. Both functions have a get_latest_undeleted_version bool argument. If this is true,
+ * previous_index_key_ will contain the index key of the latest live version if any exist. If it is false (which is
+ * only the case in [batch_]write calls with dedup disabled), this field may be std::nullopt even if a live version
+ * exists, as all we require is the next_version_id_. While identifying the next version id, it is possible we will
+ * also learn that a previous live version exists, in which case previous_index_key_ is populated, and used to know
+ * that we do not need to write a symbol list key.
  */
 struct UpdateInfo {
     /**
@@ -88,4 +101,4 @@ struct UpdateInfo {
     VersionId next_version_id_;
 };
 
-} // namespace
+} // namespace arcticdb::version_store

@@ -1,13 +1,15 @@
 """
-Copyright 2023 Man Group Operations Limited
+Copyright 2026 Man Group Operations Limited
 
 Use of this software is governed by the Business Source License 1.1 included in the file licenses/BSL.txt.
 
 As of the Change Date specified in that file, in accordance with the Business Source License, use of this software will be governed by the Apache License, version 2.0.
 """
+
 import datetime
 import random
 import pandas as pd
+import pytest
 
 from arcticdb.util.test import (
     assert_frame_equal,
@@ -16,9 +18,10 @@ from arcticdb.util.test import (
     random_floats,
     random_strings_of_length_with_nan,
 )
+from arcticdb.version_store._string_dtype import _use_pyarrow_strings_in_pandas
 
 
-def test_append_stress(lmdb_version_store):
+def test_append_stress(object_version_store):
     num_rows_per_day = 1000
     num_days = 10
     identifier_length = 8
@@ -27,18 +30,18 @@ def test_append_stress(lmdb_version_store):
 
     symbol = "test_append_stress"
     df = dataframe_for_date(dt, identifiers)
-    lmdb_version_store.write(symbol, df)
+    object_version_store.write(symbol, df)
 
     for i in range(num_days):
         dt = dt + datetime.timedelta(days=1)
         new_df = dataframe_for_date(dt, identifiers)
-        lmdb_version_store.append(symbol, new_df)
-        df = df.append(new_df)
-        vit = lmdb_version_store.read(symbol)
+        object_version_store.append(symbol, new_df)
+        df = pd.concat((df, new_df))
+        vit = object_version_store.read(symbol)
         assert_frame_equal(vit.data, df)
 
 
-def test_write_parallel_stress(lmdb_version_store):
+def test_write_parallel_stress(object_version_store):
     num_rows_per_day = 1000
     num_days = 100
     identifier_length = 8
@@ -53,18 +56,18 @@ def test_write_parallel_stress(lmdb_version_store):
         dt = dt + datetime.timedelta(days=1)
         new_df = dataframe_for_date(dt, identifiers)
         dataframes.append(new_df)
-        df = df.append(new_df)
+        df = pd.concat((df, new_df))
 
     random.shuffle(dataframes)
     for d in dataframes:
-        lmdb_version_store.write(symbol, d, parallel=True)
+        object_version_store.write(symbol, d, parallel=True)
 
-    lmdb_version_store.version_store.compact_incomplete(symbol, False, False)
-    vit = lmdb_version_store.read(symbol)
+    object_version_store.version_store.compact_incomplete(symbol, False, False)
+    vit = object_version_store.read(symbol)
     assert_frame_equal(vit.data, df)
 
 
-def test_write_parallel_stress_schema_change(lmdb_version_store):
+def test_write_parallel_stress_schema_change(lmdb_version_store_dynamic_schema):
     num_rows_per_day = 1000
     num_days = 100
     num_columns = 8
@@ -82,22 +85,22 @@ def test_write_parallel_stress_schema_change(lmdb_version_store):
         new_df = pd.DataFrame(data=vals, index=index)
 
         dataframes.append(new_df)
-        df = df.append(new_df)
+        df = pd.concat((df, new_df))
         dt = dt + datetime.timedelta(days=1)
 
     random.shuffle(dataframes)
     for d in dataframes:
-        lmdb_version_store.write(symbol, d, parallel=True)
+        lmdb_version_store_dynamic_schema.write(symbol, d, parallel=True)
 
-    lmdb_version_store.version_store.compact_incomplete(symbol, False, False)
-    vit = lmdb_version_store.read(symbol)
+    lmdb_version_store_dynamic_schema.version_store.compact_incomplete(symbol, False, False)
+    vit = lmdb_version_store_dynamic_schema.read(symbol)
     df.sort_index(axis=1, inplace=True)
     result = vit.data
     result.sort_index(axis=1, inplace=True)
     assert_frame_equal(vit.data, df)
 
 
-def test_write_parallel_stress_schema_change_strings(lmdb_version_store):
+def test_write_parallel_stress_schema_change_strings(lmdb_version_store_dynamic_schema):
     num_rows_per_day = 1000
     num_days = 100
     num_columns = 8
@@ -116,22 +119,22 @@ def test_write_parallel_stress_schema_change_strings(lmdb_version_store):
         new_df = pd.DataFrame(data=vals, index=index)
 
         dataframes.append(new_df)
-        df = df.append(new_df)
+        df = pd.concat((df, new_df))
         dt = dt + datetime.timedelta(days=1)
 
     random.shuffle(dataframes)
     for d in dataframes:
-        lmdb_version_store.write(symbol, d, parallel=True)
+        lmdb_version_store_dynamic_schema.write(symbol, d, parallel=True)
 
-    lmdb_version_store.version_store.compact_incomplete(symbol, False, False)
-    vit = lmdb_version_store.read(symbol)
+    lmdb_version_store_dynamic_schema.version_store.compact_incomplete(symbol, False, False)
+    vit = lmdb_version_store_dynamic_schema.read(symbol)
     df.sort_index(axis=1, inplace=True)
     result = vit.data
     result.sort_index(axis=1, inplace=True)
     assert_frame_equal(vit.data, df)
 
 
-def test_write_parallel_stress_schema_change_strings_with_nan(lmdb_version_store):
+def test_write_parallel_stress_schema_change_strings_with_nan(lmdb_version_store_dynamic_schema):
     num_rows_per_day = 1000
     num_days = 100
     num_columns = 8
@@ -150,22 +153,22 @@ def test_write_parallel_stress_schema_change_strings_with_nan(lmdb_version_store
         new_df = pd.DataFrame(data=vals, index=index)
 
         dataframes.append(new_df)
-        df = df.append(new_df)
+        df = pd.concat((df, new_df))
         dt = dt + datetime.timedelta(days=1)
 
     random.shuffle(dataframes)
     for d in dataframes:
-        lmdb_version_store.write(symbol, d, parallel=True)
+        lmdb_version_store_dynamic_schema.write(symbol, d, parallel=True)
 
-    lmdb_version_store.version_store.compact_incomplete(symbol, False, False)
-    vit = lmdb_version_store.read(symbol)
+    lmdb_version_store_dynamic_schema.version_store.compact_incomplete(symbol, False, False)
+    vit = lmdb_version_store_dynamic_schema.read(symbol)
     df.sort_index(axis=1, inplace=True)
     result = vit.data
     result.sort_index(axis=1, inplace=True)
     assert_frame_equal(vit.data, df)
 
 
-def test_change_to_dynamic_strings(lmdb_version_store):
+def test_change_to_dynamic_strings(object_version_store):
     num_rows_per_day = 1000
     num_days = 100
     num_columns = 5
@@ -181,17 +184,17 @@ def test_change_to_dynamic_strings(lmdb_version_store):
         vals = {c: random_strings_of_length(num_rows_per_day, string_length, False) for c in columns}
         new_df = pd.DataFrame(data=vals, index=index)
         if i < num_days / 2:
-            lmdb_version_store.append(symbol, new_df, dynamic_strings=False, write_if_missing=True)
+            object_version_store.append(symbol, new_df, dynamic_strings=False, write_if_missing=True)
         else:
-            lmdb_version_store.append(symbol, new_df, dynamic_strings=True)
-        df = df.append(new_df)
+            object_version_store.append(symbol, new_df, dynamic_strings=True)
+        df = pd.concat((df, new_df))
         dt = dt + datetime.timedelta(days=1)
 
-    vit = lmdb_version_store.read(symbol)
+    vit = object_version_store.read(symbol)
     assert_frame_equal(vit.data, df)
 
 
-def test_write_parallel_stress_many_chunks(lmdb_version_store):
+def test_write_parallel_stress_many_chunks(lmdb_version_store_dynamic_schema):
     num_rows_per_day = 10
     num_days = 10
     num_columns = 8
@@ -209,15 +212,15 @@ def test_write_parallel_stress_many_chunks(lmdb_version_store):
         new_df = pd.DataFrame(data=vals, index=index)
 
         dataframes.append(new_df)
-        df = df.append(new_df)
+        df = pd.concat((df, new_df))
         dt = dt + datetime.timedelta(days=1)
 
     random.shuffle(dataframes)
     for d in dataframes:
-        lmdb_version_store.write(symbol, d, parallel=True)
+        lmdb_version_store_dynamic_schema.write(symbol, d, parallel=True)
 
-    lmdb_version_store.version_store.compact_incomplete(symbol, False, False)
-    vit = lmdb_version_store.read(symbol)
+    lmdb_version_store_dynamic_schema.version_store.compact_incomplete(symbol, False, False)
+    vit = lmdb_version_store_dynamic_schema.read(symbol)
     df.sort_index(axis=1, inplace=True)
     result = vit.data
     result.sort_index(axis=1, inplace=True)

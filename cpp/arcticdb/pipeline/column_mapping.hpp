@@ -1,41 +1,67 @@
-/* Copyright 2023 Man Group Operations Limited
+/* Copyright 2026 Man Group Operations Limited
  *
  * Use of this software is governed by the Business Source License 1.1 included in the file licenses/BSL.txt.
  *
- * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software will be governed by the Apache License, version 2.0.
+ * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software
+ * will be governed by the Apache License, version 2.0.
  */
 
+#pragma once
 #include <arcticdb/entity/types.hpp>
+#include <arcticdb/util/bitset.hpp>
+#include <cstdint>
+#include <optional>
 
-namespace arcticdb {
-
-inline std::size_t sizeof_datatype(const TypeDescriptor &td) {
-    return td.visit_tag([](auto dt) {
-        using RawType = typename std::decay_t<decltype(dt)>::DataTypeTag::raw_type;
-        return sizeof(RawType);
-    });
+namespace arcticdb::pipelines {
+struct PipelineContextRow;
 }
 
+namespace arcticdb {
+class Column;
+class SegmentInMemory;
+
+enum class RowSpace : std::uint8_t { FRAME, SEGMENT };
+
+template<RowSpace Space>
+struct ColumnTruncation {
+    ColumnTruncation(std::optional<size_t> start, std::optional<size_t> end) : start_(start), end_(end) {}
+
+    ColumnTruncation() = default;
+
+    bool requires_truncation() const { return start_ || end_; }
+
+    std::optional<size_t> start_;
+    std::optional<size_t> end_;
+};
+
+using FrameTruncation = ColumnTruncation<RowSpace::FRAME>;
+using SegmentTruncation = ColumnTruncation<RowSpace::SEGMENT>;
+
 struct ColumnMapping {
-    const TypeDescriptor source_type_desc_;
-    const TypeDescriptor dest_type_desc_;
-    const FieldDescriptor::Proto& frame_field_descriptor_;
+    const entity::TypeDescriptor source_type_desc_;
+    const entity::TypeDescriptor dest_type_desc_;
+    const entity::Field& frame_field_descriptor_;
     const size_t dest_size_;
     const size_t num_rows_;
     const size_t first_row_;
     const size_t offset_bytes_;
     const size_t dest_bytes_;
+    const size_t dest_col_;
+    FrameTruncation truncate_;
 
-    ColumnMapping(SegmentInMemory &frame, size_t dst_col, size_t field_col, pipelines::PipelineContextRow &context) :
-        source_type_desc_(type_desc_from_proto(context.descriptor().fields(field_col).type_desc())),
-        dest_type_desc_(type_desc_from_proto(frame.field(dst_col).type_desc())),
-        frame_field_descriptor_(frame.field(dst_col)),
-        dest_size_(sizeof_datatype(dest_type_desc_)),
-        num_rows_(context.slice_and_key().slice_.row_range.diff()),
-        first_row_(context.slice_and_key().slice_.row_range.first - frame.offset()),
-        offset_bytes_(dest_size_ * first_row_),
-        dest_bytes_(dest_size_ * num_rows_) {
-    }
+    ColumnMapping(SegmentInMemory& frame, size_t dst_col, size_t field_col, pipelines::PipelineContextRow& context);
+
+    ColumnMapping(
+            const entity::TypeDescriptor source_type_desc, const entity::TypeDescriptor dest_type_desc,
+            const entity::Field& frame_field_descriptor, const size_t dest_size, const size_t num_rows,
+            const size_t first_row, const size_t offset_bytes, const size_t dest_bytes, const size_t dest_col
+    );
+
+    void set_truncate(FrameTruncation truncate) { truncate_ = truncate; }
+
+    bool requires_truncation() const { return truncate_.requires_truncation(); }
+
+    SegmentTruncation segment_truncation() const;
 };
 
 struct StaticColumnMappingIterator {
@@ -49,110 +75,47 @@ struct StaticColumnMappingIterator {
     size_t dst_col_ = 0;
     bool invalid_ = false;
     const std::optional<util::BitSet>& bit_set_;
-    
-    StaticColumnMappingIterator(pipelines::PipelineContextRow& context, size_t index_fieldcount) :
-        index_fieldcount_(index_fieldcount),
-        field_count_(context.slice_and_key().slice_.col_range.diff() + index_fieldcount),
-        first_slice_col_offset_(context.slice_and_key().slice_.col_range.first),
-        last_slice_col_offset_(context.slice_and_key().slice_.col_range.second),
-        bit_set_(context.get_selected_columns()) {
-            prev_col_offset_ = first_slice_col_offset_ - 1;
-            if(bit_set_) {
-                source_col_ = bit_set_.value()[bv_size(first_slice_col_offset_)] ? first_slice_col_offset_ : bit_set_->get_next(bv_size(first_slice_col_offset_));
-                if (bit_set_.value()[bv_size(first_slice_col_offset_)]) {
-                    source_col_ = first_slice_col_offset_;
-                } else {
-                    auto next_pos = bit_set_->get_next(bv_size(first_slice_col_offset_));
-                    // We have to do this extra check in bitmagic, get_next returns 0 in case no next present
-                    if (next_pos == 0 && bit_set_->size() > 0 && !bit_set_->test(0))
-                        invalid_ = true;
-                    else
-                        source_col_ = next_pos;
-                }
-                if(source_col_ < first_slice_col_offset_)
-                    invalid_ = true;
 
-            } else {
-                source_col_ = first_slice_col_offset_;
-            }
+    StaticColumnMappingIterator(pipelines::PipelineContextRow& context, size_t index_fieldcount);
 
-            dst_col_ = bit_set_ ? bit_set_->count_range(0, bv_size(source_col_)) - 1 : source_col_;
-            source_field_pos_ = (source_col_ - first_slice_col_offset_) + index_fieldcount_;
-    }
-
-    std::optional<size_t> get_next_source_col() const {
-        if(!bit_set_) {
-            return source_col_ + 1;
-        } else {
-            auto next_pos = bit_set_->get_next(bv_size(source_col_));
-            if(next_pos == 0)
-                return std::nullopt;
-            else
-                return next_pos;
-        }
-    }
-
-    void advance() {
-        ++dst_col_;
-        prev_col_offset_ = source_col_;
-        auto new_source_col = get_next_source_col();
-        if(new_source_col) {
-            source_col_ = new_source_col.value();
-            source_field_pos_ = (source_col_ - first_slice_col_offset_) + index_fieldcount_;
-        } else {
-            source_field_pos_ = field_count_;
-            source_col_ = last_slice_col_offset_;
-        }
-    }
-
-    bool invalid() const {
-        return invalid_;
-    }
-
-    bool has_next() const {
-        return source_field_pos_ < field_count_;
-    }
-
-    bool at_end_of_selected() const {
-        return !source_col_ || source_col_ >= last_slice_col_offset_;
-    }
-
-    size_t remaining_fields() const {
-        return field_count_ - source_field_pos_;
-    }
-
-    size_t prev_col_offset() const {
-        return prev_col_offset_;
-    }
-
-    size_t source_field_pos() const {
-        return source_field_pos_;
-    }
-
-    size_t source_col() const {
-        return source_col_;
-    }
-
-    size_t first_slice_col_offset() const {
-        return first_slice_col_offset_;
-    }
-
-    size_t last_slice_col_offset() const {
-        return last_slice_col_offset_;
-    }
-
-    size_t dest_col() const {
-        return dst_col_;
-    }
-
-    size_t field_count() const {
-        return field_count_;
-    }
-
-    size_t index_fieldcount() const {
-        return index_fieldcount_;
-    }
+    void advance();
+    [[nodiscard]] std::optional<size_t> get_next_source_col() const;
+    [[nodiscard]] bool invalid() const;
+    [[nodiscard]] bool has_next() const;
+    [[nodiscard]] bool at_end_of_selected() const;
+    [[nodiscard]] size_t remaining_fields() const;
+    [[nodiscard]] size_t prev_col_offset() const;
+    [[nodiscard]] size_t source_field_pos() const;
+    [[nodiscard]] size_t source_col() const;
+    [[nodiscard]] size_t first_slice_col_offset() const;
+    [[nodiscard]] size_t last_slice_col_offset() const;
+    [[nodiscard]] size_t dest_col() const;
+    [[nodiscard]] size_t field_count() const;
+    [[nodiscard]] size_t index_fieldcount() const;
 };
 
+void handle_truncation(Column& dest_column, const FrameTruncation& truncate);
+
+void handle_truncation(Column& dest_column, const ColumnMapping& mapping);
+
+struct PositionsAfterTruncation {
+    SegmentTruncation segment_rows;
+    // Byte offset, in the frame, of the first row kept after truncation
+    size_t extra_buffer_position;
+};
+
+PositionsAfterTruncation get_positions_after_truncation(const ColumnMapping& mapping);
+
+void truncate_segment_bitset(util::BitSet& bv, const SegmentTruncation& segment_rows);
+
+void create_dense_bitmap(
+        size_t offset, const util::BitSet& sparse_map, Column& dest_column, entity::AllocationType allocation_type
+);
+
+void create_dense_bitmap_all_zeros(
+        size_t offset, size_t num_bits, Column& dest_column, entity::AllocationType allocation_type
+);
+
+void create_dense_bitmap_if_any_nulls(size_t offset, const util::BitSet& bv, Column& dest_column);
 
 } // namespace arcticdb

@@ -1,72 +1,73 @@
-/* Copyright 2023 Man Group Operations Limited
+/* Copyright 2026 Man Group Operations Limited
  *
  * Use of this software is governed by the Business Source License 1.1 included in the file licenses/BSL.txt.
  *
- * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software will be governed by the Apache License, version 2.0.
+ * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software
+ * will be governed by the Apache License, version 2.0.
  */
 
 #pragma once
 
-#include <fmt/format.h>
-#include <folly/Likely.h>
-#include <pybind11/pybind11.h>
-#include <pybind11/numpy.h>
 #include <arcticdb/util/preconditions.hpp>
 #include <arcticdb/util/constructors.hpp>
-#include <arcticdb/util/variant.hpp>
+#include <arcticdb/storage/memory_layout.hpp>
 
-#include <algorithm>
-#include <cstdint>
 #include <vector>
 #include <string>
-#include <exception>
 #include <type_traits>
-#include <iostream>
-#include <optional>
 #include <variant>
-#include <arcticdb/log/log.hpp>
 
-#include <arcticdb/entity/protobufs.hpp>
-#include <google/protobuf/util/message_differencer.h>
+#ifdef _WIN32
+// `ssize_t` is defined in `sys/types.h` but it is not ISO C (it simply is POSIX), hence its is not defined natively by
+// MSVC. See: https://learn.microsoft.com/en-us/windows/win32/winprog/windows-data-types
+#include <BaseTsd.h>
+using ssize_t = SSIZE_T;
+#endif
 
-#include <folly/Range.h>
+namespace arcticdb {
 
-namespace arcticdb::entity {
-
-/**
- * Contains mappings for types used in to model / describe TickStreams.
- * This will typically at first be mapping protobuf objects in order to avoid strong
- * coupling of implementation to proto
- */
 using NumericId = int64_t;
+using UnsignedId = uint64_t;
 using StringId = std::string;
-using VariantId = std::variant<NumericId, StringId>;
+using VariantId = std::variant<NumericId, StringId, UnsignedId>;
 using StreamId = VariantId;
+
+namespace entity {
+
 using SnapshotId = VariantId;
 using VersionId = uint64_t;
+using SignedVersionId = int64_t;
 using GenerationId = VersionId;
 using timestamp = int64_t;
-using shape_t = ssize_t;
-using stride_t = ssize_t;
-using position_t = ssize_t;
+using shape_t = int64_t;
+using stride_t = int64_t;
+using position_t = int64_t;
 
 /** The VariantId holds int64 (NumericId) but is also used to store sizes up to uint64, so needs safe conversion */
-inline NumericId safe_convert_to_numeric_id(uint64_t input, const char* input_name) {
-    util::check(input <= static_cast<uint64_t>(std::numeric_limits<NumericId>::max()),
-        "{} greater than 2^63 is not supported.", input_name);
+inline NumericId safe_convert_to_numeric_id(uint64_t input) {
+    util::check(
+            input <= static_cast<uint64_t>(std::numeric_limits<NumericId>::max()),
+            "Numeric symbol greater than 2^63 is not supported."
+    );
     return static_cast<NumericId>(input);
 }
 
-namespace py = pybind11;
-
-
-// See https://sourceforge.net/p/numpy/mailman/numpy-discussion/thread/1139250278.7538.52.camel%40localhost.localdomain/#msg11998404
-constexpr size_t UNICODE_WIDTH = sizeof(Py_UNICODE);
+// See: https://github.com/python/cpython/issues/105156
+// See: https://peps.python.org/pep-0393/
+using UnicodeType = wchar_t;
+constexpr size_t UNICODE_WIDTH = sizeof(UnicodeType);
 constexpr size_t ASCII_WIDTH = 1;
-//TODO: Fix unicode width for windows
+// TODO: Fix unicode width for windows
 #ifndef _WIN32
-    static_assert(UNICODE_WIDTH == 4, "Only support python platforms where unicode width is 4");
+static_assert(UNICODE_WIDTH == 4, "Only support python platforms where unicode width is 4");
 #endif
+
+// The character width of a fixed-width UTF string as the string pool holds it. Fixed-width columns
+// are written from numpy `<U` arrays, whose characters are UCS-4 on every platform, and the pool keeps
+// those bytes verbatim. Code reading pool data must use this and not UNICODE_WIDTH, which follows
+// wchar_t and so is only two bytes on Windows.
+constexpr size_t UTF32_WIDTH = sizeof(char32_t);
+static_assert(UTF32_WIDTH == 4, "UCS-4 is four bytes per character on every platform");
 
 // Beware, all the enum values of the field must match exactly the values
 // descriptors.proto::TypeDescriptor::ValueType
@@ -77,80 +78,114 @@ enum class ValueType : uint8_t {
     FLOAT = 3,
 
     BOOL = 4,
-    MICROS_UTC = 5,
+    NANOSECONDS_UTC = 5,
 
-//    SYMBOL = 6, // categorical string of low cardinality suitable for dictionary encoding
+    //    SYMBOL = 6, // categorical string of low cardinality suitable for dictionary encoding
     ASCII_FIXED = 7, // fixed size string when dim > 1, inputs of type uint8_t, no encoding
-    UTF8_FIXED = 8, // fixed size string when dim > 1, inputs of type uint8_t, utf8 encoding
-    BYTES = 9, // implies fixed size bytes array when dim > 1, opaque
+    UTF8_FIXED = 8,  // fixed size string when dim > 1, inputs of type uint8_t, utf8 encoding
+    BYTES = 9,       // implies fixed size bytes array when dim > 1, opaque
     // PICKLE = 12, // BYTES + pickle specific encoding
 
     UTF_DYNAMIC = 11,
     ASCII_DYNAMIC = 12,
+    // EMPTY is used by:
+    //  - empty columns whose type has not been explicitly specified
+    //  - columns full of placeholder values such as `None.`
+    //  (e.g. in Pandas, `pd.DataFrame({"c": [None, None, None]})`, would be mapped
+    //  within ArcticDB to a column of type `EMPTY`)
+    // EMPTY can be promoted to any type.
+    // For instance, Pandas empty series whose types has not been specified is mapping to EMPTY.
+    // When data is appended, the column type is inferred from the data and the column is promoted to the inferred type.
+    EMPTY = 13,
+    /// Nullable booleans
+    BOOL_OBJECT = 14,
+
+    COUNT // Not a real value type, should not be added to proto descriptor. Used to count the number of items in the
+          // enum
 };
 
+enum class AllocationType : uint8_t { DYNAMIC = 0, PRESIZED = 1, DETACHABLE = 2 };
+
+namespace detachable_block_config {
+struct Regular {
+    Regular() = default;
+    explicit Regular(size_t extra_bytes) : extra_bytes(extra_bytes) {}
+    bool operator==(const Regular&) const = default;
+    size_t extra_bytes = 0;
+};
+struct Packed {
+    bool operator==(const Packed&) const = default;
+};
+} // namespace detachable_block_config
+using DetachableBlockConfig = std::variant<detachable_block_config::Regular, detachable_block_config::Packed>;
+
+enum class Sparsity : uint8_t { NOT_PERMITTED = 0, PERMITTED = 1 };
+
 // Sequence types are composed of more than one element
-constexpr bool is_sequence_type(ValueType v){
-    return uint8_t(v) >= uint8_t(ValueType::ASCII_FIXED) &&
-    uint8_t(v) <= uint8_t(ValueType::ASCII_DYNAMIC);
+constexpr bool is_sequence_type(ValueType v) {
+    return uint8_t(v) >= uint8_t(ValueType::ASCII_FIXED) && uint8_t(v) <= uint8_t(ValueType::ASCII_DYNAMIC);
 }
 
-constexpr bool is_numeric_type(ValueType v){
-    return v == ValueType::MICROS_UTC ||
-    (uint8_t(v) >= uint8_t(ValueType::UINT) &&
-    uint8_t(v) <= uint8_t(ValueType::FLOAT));
+constexpr bool is_time_type(ValueType v) { return uint8_t(v) == uint8_t(ValueType::NANOSECONDS_UTC); }
+
+constexpr bool is_numeric_type(ValueType v) {
+    return is_time_type(v) || (uint8_t(v) >= uint8_t(ValueType::UINT) && uint8_t(v) <= uint8_t(ValueType::FLOAT));
 }
 
-constexpr bool is_floating_point_type(ValueType v){
-    return uint8_t(v) == uint8_t(ValueType::FLOAT);
-}
+constexpr bool is_floating_point_type(ValueType v) { return uint8_t(v) == uint8_t(ValueType::FLOAT); }
 
-constexpr bool is_time_type(ValueType v){
-    return uint8_t(v) == uint8_t(ValueType::MICROS_UTC);
-}
-
-constexpr bool is_integer_type(ValueType v){
+constexpr bool is_integer_type(ValueType v) {
     return uint8_t(v) == uint8_t(ValueType::INT) || uint8_t(v) == uint8_t(ValueType::UINT);
 }
 
-constexpr bool is_fixed_string_type(ValueType v){
-    return v == ValueType::ASCII_FIXED || v == ValueType::UTF8_FIXED;
-}
+constexpr bool is_fixed_string_type(ValueType v) { return v == ValueType::ASCII_FIXED || v == ValueType::UTF8_FIXED; }
 
-constexpr bool is_dynamic_string_type(ValueType v){
-    return is_sequence_type(v) && !is_fixed_string_type(v);
-}
-constexpr bool is_utf_type(ValueType v) {
-    return v == ValueType::UTF8_FIXED || v == ValueType::UTF_DYNAMIC;
-}
+constexpr bool is_dynamic_string_type(ValueType v) { return is_sequence_type(v) && !is_fixed_string_type(v); }
 
-enum class SizeBits : uint8_t {
-    UNKNOWN_SIZE_BITS = 0,
-    S8 = 1,
-    S16 = 2,
-    S32 = 3,
-    S64 = 4,
-};
+constexpr bool is_utf_type(ValueType v) { return v == ValueType::UTF8_FIXED || v == ValueType::UTF_DYNAMIC; }
+
+constexpr bool is_empty_type(ValueType v) { return v == ValueType::EMPTY; }
+
+enum class SizeBits : uint8_t { UNKNOWN_SIZE_BITS = 0, S8 = 1, S16 = 2, S32 = 3, S64 = 4, COUNT = 5 };
 
 constexpr SizeBits get_size_bits(uint8_t size) {
     switch (size) {
-        case 2:return SizeBits::S16;
-        case 4:return SizeBits::S32;
-        case 8:return SizeBits::S64;
-        default:return SizeBits::S8;
+    case 2:
+        return SizeBits::S16;
+    case 4:
+        return SizeBits::S32;
+    case 8:
+        return SizeBits::S64;
+    default:
+        return SizeBits::S8;
     }
 }
 
-namespace detail{
+[[nodiscard]] constexpr int get_byte_count(SizeBits size_bits) {
+    switch (size_bits) {
+    case SizeBits::S8:
+        return 1;
+    case SizeBits::S16:
+        return 2;
+    case SizeBits::S32:
+        return 4;
+    case SizeBits::S64:
+        return 8;
+    default:
+        util::raise_rte("Unknown size bits");
+    }
+}
+
+namespace detail {
 
 constexpr uint8_t combine_val_bits(ValueType v, SizeBits b = SizeBits::UNKNOWN_SIZE_BITS) {
     return (static_cast<uint8_t>(v) << 3u) | static_cast<uint8_t>(b);
 }
 
-} // namespace anonymous
+} // namespace detail
 
+// When adding DataType here add it to the all_data_types function
 enum class DataType : uint8_t {
-#define DT_COMBINE(TYPE, SIZE) TYPE = combine_val_bits(ValueType::TYPE, SizeBits::SIZE)
     UINT8 = detail::combine_val_bits(ValueType::UINT, SizeBits::S8),
     UINT16 = detail::combine_val_bits(ValueType::UINT, SizeBits::S16),
     UINT32 = detail::combine_val_bits(ValueType::UINT, SizeBits::S32),
@@ -162,30 +197,36 @@ enum class DataType : uint8_t {
     FLOAT32 = detail::combine_val_bits(ValueType::FLOAT, SizeBits::S32),
     FLOAT64 = detail::combine_val_bits(ValueType::FLOAT, SizeBits::S64),
     BOOL8 = detail::combine_val_bits(ValueType::BOOL, SizeBits::S8),
-    MICROS_UTC64 = detail::combine_val_bits(ValueType::MICROS_UTC, SizeBits::S64),
+    NANOSECONDS_UTC64 = detail::combine_val_bits(ValueType::NANOSECONDS_UTC, SizeBits::S64),
     ASCII_FIXED64 = detail::combine_val_bits(ValueType::ASCII_FIXED, SizeBits::S64),
     ASCII_DYNAMIC64 = detail::combine_val_bits(ValueType::ASCII_DYNAMIC, SizeBits::S64),
     UTF_FIXED64 = detail::combine_val_bits(ValueType::UTF8_FIXED, SizeBits::S64),
     UTF_DYNAMIC64 = detail::combine_val_bits(ValueType::UTF_DYNAMIC, SizeBits::S64),
-    BYTES_DYNAMIC64 = detail::combine_val_bits(ValueType::BYTES, SizeBits::S64),
+    EMPTYVAL = detail::combine_val_bits(ValueType::EMPTY, SizeBits::S64),
+    BOOL_OBJECT8 = detail::combine_val_bits(ValueType::BOOL_OBJECT, SizeBits::S8),
+    UTF_DYNAMIC32 = detail::combine_val_bits(ValueType::UTF_DYNAMIC, SizeBits::S32),
 #undef DT_COMBINE
     UNKNOWN = 0,
 };
 
 std::string_view datatype_to_str(DataType dt);
+std::string_view value_type_to_str(ValueType vt);
 
 constexpr DataType combine_data_type(ValueType v, SizeBits b = SizeBits::UNKNOWN_SIZE_BITS) {
     return static_cast<DataType>(detail::combine_val_bits(v, b));
 }
 
 // Constructs the corresponding DataType from a given primitive arithmetic type (u/int8_t, float, or double)
-template <typename T>
+template<typename T>
+requires std::is_arithmetic_v<T>
 constexpr DataType data_type_from_raw_type() {
-    static_assert(std::is_arithmetic_v<T>);
+    if constexpr (std::is_same_v<T, bool>) {
+        return DataType::BOOL8;
+    }
     if constexpr (std::is_floating_point_v<T>) {
         return combine_data_type(ValueType::FLOAT, get_size_bits(sizeof(T)));
     }
-    if constexpr(std::is_signed_v<T>) {
+    if constexpr (std::is_signed_v<T>) {
         return combine_data_type(ValueType::INT, get_size_bits(sizeof(T)));
     }
     return combine_data_type(ValueType::UINT, get_size_bits(sizeof(T)));
@@ -210,108 +251,119 @@ constexpr size_t get_type_size(DataType dt) noexcept {
     return size_t(1) << (size_t(s) - 1);
 }
 
-constexpr bool is_sequence_type(DataType v){
-    return is_sequence_type(slice_value_type(v));
-}
+constexpr bool is_sequence_type(DataType v) { return is_sequence_type(slice_value_type(v)); }
 
-constexpr bool is_numeric_type(DataType v){
-    return is_numeric_type(slice_value_type(v));
-}
+constexpr bool is_numeric_type(DataType v) { return is_numeric_type(slice_value_type(v)); }
 
-constexpr bool is_bool_type(DataType dt) {
-    return slice_value_type(dt) == ValueType::BOOL;
-}
+constexpr bool is_bool_type(DataType dt) { return slice_value_type(dt) == ValueType::BOOL; }
 
-constexpr bool is_unsigned_type(DataType dt) {
-    return slice_value_type(dt) == ValueType::UINT;
-}
+constexpr bool is_bool_object_type(DataType dt) { return slice_value_type(dt) == ValueType::BOOL_OBJECT; }
 
-constexpr bool is_signed_type(DataType dt) {
-    return slice_value_type(dt) == ValueType::INT;
-}
+constexpr bool is_unsigned_type(DataType dt) { return slice_value_type(dt) == ValueType::UINT; }
 
-constexpr bool is_floating_point_type(DataType v){
-    return is_floating_point_type(slice_value_type(v));
-}
+constexpr bool is_signed_type(DataType dt) { return slice_value_type(dt) == ValueType::INT; }
 
-constexpr bool is_time_type(DataType v){
-    return is_time_type(slice_value_type(v));
-}
+constexpr bool is_floating_point_type(DataType v) { return is_floating_point_type(slice_value_type(v)); }
 
-constexpr bool is_integer_type(DataType v){
-    return is_integer_type(slice_value_type(v));
-}
+constexpr bool is_time_type(DataType v) { return is_time_type(slice_value_type(v)); }
 
-constexpr bool is_fixed_string_type(DataType v){
-    return is_fixed_string_type(slice_value_type(v));
-}
+constexpr bool is_integer_type(DataType v) { return is_integer_type(slice_value_type(v)); }
 
-constexpr bool is_dynamic_string_type(DataType v){
-    return is_dynamic_string_type(slice_value_type(v));
-}
+constexpr bool is_fixed_string_type(DataType v) { return is_fixed_string_type(slice_value_type(v)); }
 
-constexpr bool is_utf_type(DataType v){
-    return is_utf_type(slice_value_type(v));
-}
+constexpr bool is_dynamic_string_type(DataType v) { return is_dynamic_string_type(slice_value_type(v)); }
 
-static_assert(slice_value_type((DataType::UINT16)) == ValueType(1));
+constexpr bool is_arrow_output_only_type(DataType d) { return d == DataType::UTF_DYNAMIC32; }
+
+constexpr bool is_utf_type(DataType v) { return is_utf_type(slice_value_type(v)); }
+
+constexpr bool is_empty_type(DataType v) { return is_empty_type(slice_value_type(v)); }
+
+static_assert(slice_value_type(DataType::UINT16) == ValueType(1));
 static_assert(get_type_size(DataType::UINT32) == 4);
 static_assert(get_type_size(DataType::UINT64) == 8);
 
-constexpr  ValueType get_value_type(char specifier) noexcept {
-    switch(specifier){
-        case 'u': return ValueType::UINT; //  unsigned integer
-        case 'i': return ValueType::INT; //  signed integer
-        case 'f': return ValueType::FLOAT; //  floating-point
-        case 'b': return ValueType::BOOL; //  boolean
-        case 'M': return ValueType::MICROS_UTC; //  datetime // numpy doesn't support the buffer protocol for datetime64
-        case 'U': return ValueType::UTF8_FIXED; //  Unicode
-        case 'S': return ValueType::ASCII_FIXED; //  (byte-)string
-        case 'O': return ValueType::BYTES; // Fishy, an actual type might be better
-        default:
-            return ValueType::UNKNOWN_VALUE_TYPE;    // Unknown
+constexpr ValueType get_value_type(char specifier) noexcept {
+    switch (specifier) {
+    case 'u':
+        return ValueType::UINT; //  unsigned integer
+    case 'i':
+        return ValueType::INT; //  signed integer
+    case 'f':
+        return ValueType::FLOAT; //  floating-point
+    case 'b':
+        return ValueType::BOOL; //  boolean
+        // NOTE: this is safe as of Pandas < 2.0 because `datetime64` _always_ has been using nanosecond resolution,
+        // i.e. Pandas < 2.0 _always_ provides `datetime64[ns]` and ignores any other resolution.
+        // Yet, this has changed in Pandas 2.0 and other resolution can be used,
+        // i.e. Pandas >= 2.0 will also provides `datetime64[us]`, `datetime64[ms]` and `datetime64[s]`.
+        // See:
+        // https://pandas.pydata.org/docs/dev/whatsnew/v2.0.0.html#construction-with-datetime64-or-timedelta64-dtype-with-unsupported-resolution
+        // TODO: for the support of Pandas>=2.0, convert any `datetime` to `datetime64[ns]` before-hand and do not
+        // rely uniquely on the resolution-less 'M' specifier if it this doable.
+    case 'M':
+        return ValueType::NANOSECONDS_UTC; //  datetime // numpy doesn't support the buffer protocol for datetime64
+    case 'U':
+        return ValueType::UTF8_FIXED; //  Unicode fixed-width
+    case 'S':
+        return ValueType::ASCII_FIXED; //  (byte-)string
+    case 'O':
+        return ValueType::UTF_DYNAMIC; // Unicode dynamic width
+    default:
+        return ValueType::UNKNOWN_VALUE_TYPE; // Unknown
     }
 }
 
-constexpr char get_dtype_specifier(ValueType vt){
-    switch(vt){
-        case ValueType::UINT: return 'u';
-        case ValueType::INT:  return 'i';
-        case ValueType::FLOAT: return 'f';
-        case ValueType::BOOL: return 'b';
-        case ValueType::MICROS_UTC: return 'M';
-        case ValueType::UTF8_FIXED: return 'U';
-        case ValueType::ASCII_FIXED: return 'S';
-        case ValueType::BYTES: return 'O';
-        default:
-            return 'x';
+constexpr char get_dtype_specifier(ValueType vt) {
+    switch (vt) {
+    case ValueType::UINT:
+        return 'u';
+    case ValueType::INT:
+        return 'i';
+    case ValueType::FLOAT:
+        return 'f';
+    case ValueType::BOOL:
+        return 'b';
+        // NOTE: this is safe as of Pandas < 2.0 because `datetime64` _always_ has been using nanosecond resolution,
+        // i.e. Pandas < 2.0 _always_ provides `datetime64[ns]` and ignores any other resolution.
+        // Yet, this has changed in Pandas 2.0 and other resolution can be used,
+        // i.e. Pandas >= 2.0 will also provides `datetime64[us]`, `datetime64[ms]` and `datetime64[s]`.
+        // See:
+        // https://pandas.pydata.org/docs/dev/whatsnew/v2.0.0.html#construction-with-datetime64-or-timedelta64-dtype-with-unsupported-resolution
+        // TODO: for the support of Pandas>=2.0, convert any `datetime` to `datetime64[ns]` before-hand and do not
+        // rely uniquely on the resolution-less 'M' specifier if it this doable.
+    case ValueType::NANOSECONDS_UTC:
+        return 'M';
+    case ValueType::UTF8_FIXED:
+        return 'U';
+    case ValueType::ASCII_FIXED:
+        return 'S';
+    case ValueType::BYTES:
+    case ValueType::EMPTY:
+        return 'O';
+    default:
+        return 'x';
     }
 }
 
-constexpr char get_dtype_specifier(DataType dt){
-    return get_dtype_specifier(slice_value_type(dt));
-}
+constexpr char get_dtype_specifier(DataType dt) { return get_dtype_specifier(slice_value_type(dt)); }
 
 static_assert(get_value_type('u') == ValueType::UINT);
 
 struct DataTypeTagBase {};
 
 template<DataType DT>
-struct DataTypeTag {
-};
+struct DataTypeTag {};
 
-#define DATA_TYPE_TAG(__DT__, __T__)  \
-template<> \
-struct DataTypeTag<DataType::__DT__> : public DataTypeTagBase { \
-    static constexpr DataType data_type = DataType::__DT__; \
-    static constexpr ValueType value_type = slice_value_type(DataType::__DT__); \
-    static constexpr SizeBits size_bits = slice_bit_size(DataType::__DT__); \
-    using raw_type = __T__; \
-}; \
-using TAG_##__DT__ = DataTypeTag<DataType::__DT__>;
-
-using timestamp = int64_t;
-
+#define DATA_TYPE_TAG(__DT__, __T__)                                                                                   \
+    template<>                                                                                                         \
+    struct DataTypeTag<DataType::__DT__> : public DataTypeTagBase {                                                    \
+        static constexpr DataType data_type = DataType::__DT__;                                                        \
+        static constexpr ValueType value_type = slice_value_type(DataType::__DT__);                                    \
+        static constexpr SizeBits size_bits = slice_bit_size(DataType::__DT__);                                        \
+        using raw_type = __T__;                                                                                        \
+    };                                                                                                                 \
+    using TAG_##__DT__ = DataTypeTag<DataType::__DT__>;
 
 DATA_TYPE_TAG(UINT8, std::uint8_t)
 DATA_TYPE_TAG(UINT16, std::uint16_t)
@@ -324,11 +376,16 @@ DATA_TYPE_TAG(INT64, std::int64_t)
 DATA_TYPE_TAG(FLOAT32, float)
 DATA_TYPE_TAG(FLOAT64, double)
 DATA_TYPE_TAG(BOOL8, bool)
-DATA_TYPE_TAG(MICROS_UTC64, timestamp)
+DATA_TYPE_TAG(NANOSECONDS_UTC64, timestamp)
 DATA_TYPE_TAG(ASCII_FIXED64, std::uint64_t)
 DATA_TYPE_TAG(ASCII_DYNAMIC64, std::uint64_t)
 DATA_TYPE_TAG(UTF_FIXED64, std::uint64_t)
 DATA_TYPE_TAG(UTF_DYNAMIC64, std::uint64_t)
+DATA_TYPE_TAG(
+        UTF_DYNAMIC32, std::int32_t
+) // Signed to align with pyarrow spec. See definition of `string_dict_from_block`
+DATA_TYPE_TAG(EMPTYVAL, std::uint64_t)
+DATA_TYPE_TAG(BOOL_OBJECT8, uint8_t)
 #undef DATA_TYPE_TAG
 
 enum class Dimension : uint8_t {
@@ -337,17 +394,16 @@ enum class Dimension : uint8_t {
     Dim2 = 2,
 };
 
-struct DimensionTagBase {
-};
+struct DimensionTagBase {};
 
 template<Dimension dim>
-struct DimensionTag {
-};
+struct DimensionTag {};
 
-#define DIMENSION(__D__) template<> \
-struct DimensionTag<Dimension::Dim##__D__> : public DimensionTagBase { \
-    static constexpr Dimension value = Dimension::Dim##__D__; \
-}
+#define DIMENSION(__D__)                                                                                               \
+    template<>                                                                                                         \
+    struct DimensionTag<Dimension::Dim##__D__> : public DimensionTagBase {                                             \
+        static constexpr Dimension value = Dimension::Dim##__D__;                                                      \
+    }
 DIMENSION(0);
 DIMENSION(1);
 DIMENSION(2);
@@ -355,565 +411,274 @@ DIMENSION(2);
 
 Dimension as_dim_checked(uint8_t d);
 
-inline void set_data_type(DataType data_type, arcticdb::proto::descriptors::TypeDescriptor& type_desc) {
-    type_desc.set_size_bits(
-            static_cast<arcticdb::proto::descriptors::TypeDescriptor_SizeBits>(
-                    static_cast<std::uint8_t>(slice_bit_size(data_type))));
-    type_desc.set_value_type(
-            static_cast<arcticdb::proto::descriptors::TypeDescriptor_ValueType>(
-                    static_cast<std::uint8_t>(slice_value_type(data_type))));
-}
+struct TypeDescriptor;
 
+inline void set_data_type(DataType data_type, TypeDescriptor& type_desc);
+
+#pragma pack(push, 1)
 struct TypeDescriptor {
     DataType data_type_;
     Dimension dimension_;
 
-    using Proto = arcticdb::proto::descriptors::TypeDescriptor;
-
     TypeDescriptor(DataType dt, uint8_t dim) : data_type_(dt), dimension_(as_dim_checked(dim)) {}
     constexpr TypeDescriptor(DataType dt, Dimension dim) : data_type_(dt), dimension_(dim) {}
     constexpr TypeDescriptor(ValueType v, SizeBits b, Dimension dim) :
-        data_type_(combine_data_type(v, b)), dimension_(dim) {}
+        data_type_(combine_data_type(v, b)),
+        dimension_(dim) {}
 
     TypeDescriptor() : data_type_(DataType::UINT8), dimension_(Dimension::Dim0) {}
 
     ARCTICDB_MOVE_COPY_DEFAULT(TypeDescriptor)
 
     template<typename Callable>
-    auto visit_tag(Callable &&callable) const;
+    constexpr auto visit_tag(Callable&& callable) const;
 
-
-    bool operator==(const TypeDescriptor &o) const {
+    [[nodiscard]] constexpr bool operator==(const TypeDescriptor& o) const {
         return data_type_ == o.data_type_ && dimension_ == o.dimension_;
     }
 
-    bool operator!=(const TypeDescriptor &o) const {
-        return !(*this == o);
+    [[nodiscard]] constexpr bool operator!=(const TypeDescriptor& o) const { return !(*this == o); }
+
+    [[nodiscard]] constexpr DataType data_type() const { return data_type_; }
+
+    [[nodiscard]] constexpr ValueType value_type() const { return slice_value_type(data_type_); }
+
+    [[nodiscard]] constexpr Dimension dimension() const { return dimension_; }
+
+    void set_size_bits(SizeBits new_size_bits) {
+        data_type_ = combine_data_type(slice_value_type(data_type_), new_size_bits);
     }
 
-    [[nodiscard]] DataType data_type() const {
-        return data_type_;
-    }
+    [[nodiscard]] SizeBits get_size_bits() const { return slice_bit_size(data_type_); }
 
-    [[nodiscard]] Dimension dimension() const {
-        return dimension_;
-    }
-
-    explicit operator Proto() const {
-        return proto();
-    }
-
-    Proto proto() const {
-        arcticdb::proto::descriptors::TypeDescriptor output;
-        output.set_dimension(static_cast<std::uint32_t>(dimension_));
-        set_data_type(data_type_, output);
-
-        return output;
-    }
+    [[nodiscard]] constexpr int get_type_bytes() const { return get_byte_count(slice_bit_size(data_type_)); }
 };
+#pragma pack(pop)
 
-inline TypeDescriptor make_scalar_type(DataType dt) {
-    return TypeDescriptor{dt, Dimension::Dim0};
+/// @brief Check if the type must contain data
+/// Some types are allowed not to have any data, e.g. empty arrays or the empty type (which by design denotes the
+/// lack of data).
+/// @return true if the type must contain data, false it it's allowed for the type to have 0 bytes of data
+constexpr bool must_contain_data(TypeDescriptor td) {
+    return !(is_empty_type(td.data_type()) || td.dimension() > Dimension::Dim0);
 }
 
+/// @biref Check if type descriptor corresponds to numpy array type
+/// @important Be sure to match this with the type handler registry in:
+/// cpp/arcticdb/python/python_module.cpp#register_type_handlers
+constexpr bool is_array_type(TypeDescriptor td) {
+    return (is_numeric_type(td.data_type()) || is_bool_type(td.data_type()) || is_empty_type(td.data_type())) &&
+           (td.dimension() == Dimension::Dim1);
+}
+
+constexpr bool is_object_type(TypeDescriptor td) {
+    return is_dynamic_string_type(slice_value_type(td.data_type())) || is_bool_object_type(td.data_type()) ||
+           is_array_type(td);
+}
+
+constexpr bool is_arrow_output_only_type(TypeDescriptor td) { return is_arrow_output_only_type(td.data_type()); }
+
+inline void set_data_type(DataType data_type, TypeDescriptor& type_desc) { type_desc.data_type_ = data_type; }
+
+std::size_t data_type_size(const TypeDescriptor& td);
+
+inline TypeDescriptor make_scalar_type(DataType dt) { return TypeDescriptor{dt, Dimension::Dim0}; }
+
+inline TypeDescriptor make_array_type(DataType dt) { return TypeDescriptor{dt, Dimension::Dim1}; }
+
 template<typename DT, typename D>
+requires std::is_base_of_v<DataTypeTagBase, DT> && std::is_base_of_v<DimensionTagBase, D>
 struct TypeDescriptorTag {
-    static_assert(std::is_base_of_v<DataTypeTagBase, DT>);
-    static_assert(std::is_base_of_v<DimensionTagBase, D>);
     using DataTypeTag = DT;
     using DimensionTag = D;
-    explicit constexpr operator TypeDescriptor() const {
+    using RawType = typename DT::raw_type;
+    explicit constexpr operator TypeDescriptor() const { return type_descriptor(); }
+
+    [[nodiscard]] static constexpr Dimension dimension() { return DimensionTag::value; }
+
+    [[nodiscard]] static constexpr DataType data_type() { return DataTypeTag::data_type; }
+
+    [[nodiscard]] static constexpr TypeDescriptor type_descriptor() {
         return TypeDescriptor{DataTypeTag::data_type, DimensionTag::value};
     }
 };
 
-inline DataType get_data_type(const arcticdb::proto::descriptors::TypeDescriptor& type_desc) {
-    return combine_data_type(
-        static_cast<ValueType>(static_cast<uint8_t >(type_desc.value_type())),
-        static_cast<SizeBits>(static_cast<uint8_t >(type_desc.size_bits()))
-        );
-}
-
-inline TypeDescriptor type_desc_from_proto(const arcticdb::proto::descriptors::TypeDescriptor type_desc) {
-    return {
-        combine_data_type(
-            static_cast<ValueType>(static_cast<uint8_t >(type_desc.value_type())),
-            static_cast<SizeBits>(static_cast<uint8_t >(type_desc.size_bits()))
-        ),
-        static_cast<Dimension>(static_cast<uint8_t>(type_desc.dimension()))
-    };
-}
-
-inline DataType data_type_from_proto(const arcticdb::proto::descriptors::TypeDescriptor type_desc) {
-    return type_desc_from_proto((type_desc)).data_type();
-}
-
-template <typename DTT>
+template<typename DTT>
 using ScalarTagType = TypeDescriptorTag<DTT, DimensionTag<Dimension::Dim0>>;
 
-struct FieldDescriptor {
-    TypeDescriptor type_desc() const {
-        return type_desc_from_proto(data_.type_desc());
-    }
-
-    const std::string& name() const {
-        return data_.name();
-    }
-
-    using Proto = arcticdb::proto::descriptors::StreamDescriptor_FieldDescriptor;
-
-    Proto data_;
-
-    const auto& proto() const { return data_; }
-
-    explicit operator const Proto&()  const {
-        return proto();
-    }
-
-    FieldDescriptor() = default;
-
-    explicit FieldDescriptor(const TypeDescriptor &td, const std::string& n = std::string()) {
-        data_.mutable_type_desc()->CopyFrom(static_cast<arcticdb::proto::descriptors::TypeDescriptor>(td));
-        data_.set_name(n);
-    }
-
-    explicit FieldDescriptor(Proto&& data) :
-        data_(std::move(data)) {
-    }
-
-    friend bool operator<(const FieldDescriptor &l, const FieldDescriptor &r) {
-        const auto l_data_type = get_data_type(l.data_.type_desc());
-        const auto r_data_type = get_data_type(r.data_.type_desc());
-        const auto l_dim = l.data_.type_desc().dimension();
-        const auto r_dim = r.data_.type_desc().dimension();
-        auto lt = std::tie(l.name(), l_data_type, l_dim);
-        auto rt = std::tie(r.name(), r_data_type, r_dim);
-        return lt < rt;
-    }
-
-    ARCTICDB_MOVE_COPY_DEFAULT(FieldDescriptor)
+template<typename T>
+struct ScalarTypeInfo {
+    using TDT = ScalarTagType<T>;
+    static constexpr auto data_type = TDT::DataTypeTag::data_type;
+    using RawType = typename TDT::DataTypeTag::raw_type;
 };
 
-template <typename Callable>
-auto visit_field(const FieldDescriptor::Proto& field, Callable&& c) {
-    auto td = type_desc_from_proto(field.type_desc());
-    return td.template visit_tag<>(std::forward<Callable>(c));
-}
-
-inline bool operator==(const FieldDescriptor &l, const FieldDescriptor &r) {
-    return l.type_desc() == r.type_desc() && l.name() == r.name();
-}
-
-template <Dimension dim>
-FieldDescriptor::Proto field_proto(DataType dt, std::string_view name) {
-    using namespace arcticdb::proto::descriptors;
-    StreamDescriptor_FieldDescriptor output;
-    if(!name.empty())
-        output.set_name(name.data(), name.size());
-
-    output.mutable_type_desc()->set_dimension(static_cast<uint32_t>(dim));
-    output.mutable_type_desc()->set_size_bits(static_cast<arcticdb::proto::descriptors::TypeDescriptor_SizeBits>(
-                                                  static_cast<std::uint8_t>(slice_bit_size(dt))));
-
-    output.mutable_type_desc()->set_value_type(
-        static_cast<arcticdb::proto::descriptors::TypeDescriptor_ValueType>(
-            static_cast<std::uint8_t>(slice_value_type(dt))));
-
-    return output;
-}
-
-inline auto scalar_field_proto (DataType dt, std::string_view name) {
-    return field_proto<Dimension::Dim0>(dt, name);
-}
-
-inline auto scalar_field_proto(TypeDescriptor::Proto&& proto, std::string_view name = std::string_view()) {
-    using namespace arcticdb::proto::descriptors;
-    StreamDescriptor_FieldDescriptor output;
-    if(!name.empty())
-        output.set_name(name.data(), name.size());
-
-    *output.mutable_type_desc() = std::move(proto);
-    return output;
-}
-
-inline auto scalar_field_proto(const TypeDescriptor::Proto& proto, std::string_view name = std::string_view()) {
-    using namespace arcticdb::proto::descriptors;
-    StreamDescriptor_FieldDescriptor output;
-    if(!name.empty())
-        output.set_name(name.data(), name.size());
-
-    output.mutable_type_desc()->CopyFrom(proto);
-    return output;
-}
-
-struct IndexDescriptor {
-        using Proto = arcticdb::proto::descriptors::IndexDescriptor;
-
-    Proto data_;
-    using Type = arcticdb::proto::descriptors::IndexDescriptor::Type;
-
-    static const Type UNKNOWN = arcticdb::proto::descriptors::IndexDescriptor_Type_UNKNOWN;
-    static const Type ROWCOUNT = arcticdb::proto::descriptors::IndexDescriptor_Type_ROWCOUNT;
-    static const Type STRING = arcticdb::proto::descriptors::IndexDescriptor_Type_STRING;
-    static const Type TIMESTAMP = arcticdb::proto::descriptors::IndexDescriptor_Type_TIMESTAMP;
-
+struct IndexDescriptorImpl : public IndexDescriptor {
     using TypeChar = char;
 
+    IndexDescriptorImpl() = default;
 
-    IndexDescriptor() = default;
-    IndexDescriptor(size_t field_count, Type type) {
-        data_.set_kind(type);
-        data_.set_field_count(static_cast<uint32_t>(field_count));
-    }
+    IndexDescriptorImpl(Type type, uint32_t field_count) : IndexDescriptor(type, field_count) {}
 
-    explicit IndexDescriptor(const arcticdb::proto::descriptors::IndexDescriptor& data)
-        : data_(data) {
-    }
+    // Maintained as this is the constructor the Python interface uses
+    // Prefer using the constructor above internally as the argument order matches that of IndexDescriptor
+    IndexDescriptorImpl(uint32_t field_count, Type type) : IndexDescriptor(type, field_count) {}
 
-    bool uninitialized() const {
-        return data_.field_count() == 0 && data_.kind() == Type::IndexDescriptor_Type_UNKNOWN;
-    }
+    IndexDescriptorImpl(const IndexDescriptor& idx) : IndexDescriptor(idx) {}
 
-    const Proto& proto() const  {
-        return data_;
-    }
+    [[nodiscard]] bool uninitialized() const { return field_count() == 0 && type_ == Type::UNKNOWN; }
 
-    size_t field_count() const {
-        return static_cast<size_t>(data_.field_count());
-    }
+    [[nodiscard]] uint32_t field_count() const { return field_count_; }
 
-    Type type() const {
-        return data_.kind();
-    }
+    [[nodiscard]] Type type() const { return type_; }
 
-    void set_type(Type type) {
-        data_.set_kind(type);
-    }
+    void set_type(Type type) { type_ = type; }
 
-    ARCTICDB_MOVE_COPY_DEFAULT(IndexDescriptor)
+    void set_field_count(uint32_t field_count) { field_count_ = field_count; }
 
-    friend bool operator==(const IndexDescriptor& left, const IndexDescriptor& right) {
-        return left.type() == right.type();
+    ARCTICDB_MOVE_COPY_DEFAULT(IndexDescriptorImpl)
+
+    friend bool operator==(const IndexDescriptorImpl& left, const IndexDescriptorImpl& right) {
+        return left.type() == right.type() && left.field_count_ == right.field_count_;
     }
 };
 
-constexpr IndexDescriptor::TypeChar to_type_char(IndexDescriptor::Type type) {
+constexpr IndexDescriptorImpl::TypeChar to_type_char(IndexDescriptorImpl::Type type) {
     switch (type) {
-    case IndexDescriptor::TIMESTAMP:return 'T';
-    case IndexDescriptor::ROWCOUNT:return 'R';
-    case IndexDescriptor::STRING:return 'S';
-    case IndexDescriptor::UNKNOWN:return 'U';
-    default:util::raise_rte("Unknown index type: {}", type);
+    case IndexDescriptorImpl::Type::TIMESTAMP:
+        return 'T';
+    case IndexDescriptorImpl::Type::ROWCOUNT:
+        return 'R';
+    case IndexDescriptorImpl::Type::STRING:
+        return 'S';
+    case IndexDescriptorImpl::Type::UNKNOWN:
+        return 'U';
+    default:
+        util::raise_rte("Unknown index type: {}", int(type));
     }
 }
 
-constexpr IndexDescriptor::Type from_type_char(IndexDescriptor::TypeChar type) {
+constexpr IndexDescriptorImpl::Type from_type_char(IndexDescriptorImpl::TypeChar type) {
     switch (type) {
-    case 'T': return IndexDescriptor::TIMESTAMP;
-    case 'R': return IndexDescriptor::ROWCOUNT;
-    case 'S': return IndexDescriptor::STRING;
-    case 'U': return IndexDescriptor::UNKNOWN;
-    default:util::raise_rte("Unknown index type: {}", type);
+    case 'T':
+        return IndexDescriptorImpl::Type::TIMESTAMP;
+    case 'R':
+        return IndexDescriptorImpl::Type::ROWCOUNT;
+    case 'S':
+        return IndexDescriptorImpl::Type::STRING;
+    case 'U':
+        return IndexDescriptorImpl::Type::UNKNOWN;
+    default:
+        util::raise_rte("Unknown index type: {}", int(type));
     }
 }
 
-struct StreamDescriptor {
-    using Proto = arcticdb::proto::descriptors::StreamDescriptor;
+struct FieldRef {
+    TypeDescriptor type_;
+    std::string_view name_;
 
-    std::shared_ptr<Proto> data_ = std::make_shared<Proto>();
+    [[nodiscard]] TypeDescriptor type() const { return type_; }
 
-    StreamDescriptor() = default;
-    ~StreamDescriptor() = default;
+    [[nodiscard]] std::string_view name() const { return name_; }
 
-    void set_id(const StreamId& id) {
-        util::variant_match(id,
-            [this] (const StringId& str) { data_->set_str_id(str); },
-            [this] (const NumericId& n) {
-                util::check(n >= 0, "Negative NumericId is not supported");
-                data_->set_num_id(n);
-            });
-    }
-
-    static StreamId id_from_proto(Proto proto) {
-        if(proto.id_case() == arcticdb::proto::descriptors::StreamDescriptor::kNumId)
-            return safe_convert_to_numeric_id(proto.num_id(), "Numeric StreamId");
-        else
-            return proto.str_id();
-    }
-
-    StreamId id() const {
-      return id_from_proto(*data_);
-    }
-
-    IndexDescriptor index() const {
-        return IndexDescriptor(data_->index());
-    }
-
-    void set_index(const IndexDescriptor& idx) {
-        data_->mutable_index()->CopyFrom(idx.data_);
-    }
-
-    void set_index_type(const IndexDescriptor::Type type) {
-        data_->mutable_index()->set_kind(type);
-    }
-
-    void set_index_field_count(size_t size) {
-        data_->mutable_index()->set_field_count(size);
-    }
-
-    explicit StreamDescriptor(const StreamId& id) {
-        set_id(id);
-    }
-
-    void add_scalar_field(DataType data_type, std::string_view name) {
-        auto* new_field = data_->mutable_fields()->Add();
-        new_field->CopyFrom(scalar_field_proto(data_type, name));
-    }
-
-    using FieldsCollection = std::decay_t<decltype(data_->fields())>;
-
-    StreamDescriptor(const StreamId& id, const IndexDescriptor &idx, FieldsCollection&& f) {
-        set_id(id);
-        set_index(idx);
-        *data_->mutable_fields() = std::move(f);
-    }
-
-    explicit StreamDescriptor(arcticdb::proto::descriptors::StreamDescriptor&& data) :
-        data_(std::make_shared<Proto>(std::move(data))) {
-    }
-
-    explicit StreamDescriptor(const arcticdb::proto::descriptors::StreamDescriptor& data) {
-        data_->CopyFrom(data);
-    }
-
-    StreamDescriptor(const StreamDescriptor& other) = default;
-
-    friend void swap(StreamDescriptor& left, StreamDescriptor& right) noexcept {
-        using std::swap;
-
-        if(&left == &right)
-            return;
-
-        swap(left.data_, right.data_);
-    }
-
-    StreamDescriptor& operator=(StreamDescriptor other) {
-        swap(*this, other);
-        return *this;
-    }
-
-    StreamDescriptor(StreamDescriptor&& other) noexcept
-        : StreamDescriptor() {
-        swap(*this, other);
-    }
-
-    StreamDescriptor clone() const {
-        Proto proto;
-        proto.CopyFrom(*data_);
-        return StreamDescriptor{std::move(proto)};
-    };
-
-    const FieldsCollection& fields() const {
-        return data_->fields();
-    }
-
-    const FieldDescriptor::Proto& fields(size_t pos) const {
-        util::check(static_cast<int>(pos) < fields().size(), "Field index {} out of range", pos);
-        return data_->fields(static_cast<int>(pos));
-    }
-
-    const FieldDescriptor::Proto& operator[](std::size_t pos) const {
-        return fields(pos);
-    }
-
-    const FieldDescriptor::Proto& add_field(const FieldDescriptor::Proto& field) {
-        util::check(type_desc_from_proto(field.type_desc()).data_type() != DataType::UNKNOWN, "Can't create column with unknown data type");
-        auto new_field = data_->mutable_fields()->Add();
-        new_field->CopyFrom(field);
-        return *new_field;
-    }
-
-    decltype(auto) begin() {
-        return fields().begin();
-    }
-
-    decltype(auto) end() {
-        return fields().end();
-    }
-
-    decltype(auto) cbegin() const {
-        return fields().cbegin();
-    }
-
-    decltype(auto) cend() const {
-        return fields().cend();
-    }
-
-    size_t field_count() const {
-        return fields().size();
-    }
-
-    bool empty() const {
-        return fields().empty();
-    }
-
-    std::optional<std::size_t> find_field(std::string_view view) const {
-        auto it = std::find_if(cbegin(), cend(), [&](const auto& field) {
-            return field.name() == view;
-        });
-
-        if (it == cend()) return std::nullopt;
-        return std::distance(cbegin(), it);
-    }
-
-    friend bool operator==(const StreamDescriptor& left, const StreamDescriptor& right) {
-        google::protobuf::util::MessageDifferencer diff;
-        return diff.Compare(*left.data_, *right.data_);
-    }
-
-    friend bool operator !=(const StreamDescriptor& left, const StreamDescriptor& right) {
-        return !(left == right);
-    }
-
-    void erase_field(position_t field) {
-        util::check(field < position_t(fields().size()), "Column index out of range in drop_column");
-        auto it = begin();
-        std::advance(it, field);
-        data_->mutable_fields()->erase(it);
-    }
-
-    std::optional<FieldDescriptor::Proto> field_at(size_t pos) {
-        if (UNLIKELY(pos >= static_cast<size_t>(fields().size()))) return std::nullopt;
-        return fields(pos);
-    }
-
-    FieldsCollection& mutable_fields() {
-        return *data_->mutable_fields();
-    }
-
-    const FieldDescriptor::Proto& field(size_t pos) const {
-        return data_->fields(static_cast<int>(pos));
-    }
-
-    FieldDescriptor::Proto& field(size_t pos) {
-        return mutable_fields()[static_cast<int>(pos)];
-    }
-
-    const Proto& proto() const {
-        return *data_;
-    }
-
-    Proto& mutable_proto() {
-        return *data_;
-    }
-
-    void print_proto_debug_str() const {
-        data_->PrintDebugString();
+    friend bool operator==(const FieldRef& left, const FieldRef& right) {
+        return left.type_ == right.type_ && left.name_ == right.name_;
     }
 };
 
-inline void set_id(arcticdb::proto::descriptors::StreamDescriptor& pb_desc, StreamId id) {
-    std::visit([&pb_desc](auto &&arg) {
-        using IdType = std::decay_t<decltype(arg)>;
-        if constexpr (std::is_same_v<IdType, NumericId>)
-            pb_desc.set_num_id(arg);
-        else if constexpr (std::is_same_v<IdType, StringId>)
-            pb_desc.set_str_id(arg);
-        else
-            util::raise_rte("Encoding unknown descriptor type");
-    }, id);
-}
+#pragma pack(push, 1)
+struct Field {
+    uint32_t size_ = 0;
+    TypeDescriptor type_;
+    static constexpr size_t NameSize = 2u;
+    char name_[NameSize] = {};
 
-template <class IndexType>
-inline void set_index(arcticdb::proto::descriptors::StreamDescriptor &stream_desc) {
-    auto& pb_desc = *stream_desc.mutable_index();
-    pb_desc.set_field_count(std::uint32_t(IndexType::field_count()));
-    pb_desc.set_kind(static_cast<arcticdb::proto::descriptors::IndexDescriptor_Type>(
-                         static_cast<int>(IndexType::type())));
-}
+    ARCTICDB_NO_MOVE_OR_COPY(Field)
 
-template <typename IndexType, typename RangeType>
-arcticdb::proto::descriptors::StreamDescriptor index_descriptor(StreamId stream_id, IndexType, RangeType fields) {
-    arcticdb::proto::descriptors::StreamDescriptor output;
+  private:
+    explicit Field(const FieldRef& ref) { set(ref.type_, ref.name_); }
 
-    set_id(output, stream_id);
-    set_index<IndexType>(output);
-    output.mutable_fields()->Reserve(fields.size());
-    for(auto&& field : fields) {
-        auto new_field = output.mutable_fields()->Add();
-        *new_field = std::move(field); //TODO move?
+    Field(TypeDescriptor type, std::string_view name) { set(type, name); }
+
+  public:
+    static void emplace(TypeDescriptor type, std::string_view name, void* ptr) { new (ptr) Field(type, name); }
+
+    static size_t calc_size(std::string_view name) {
+        return sizeof(type_) + sizeof(size_) + std::max(NameSize, name.size());
     }
 
-    return output;
-}
+    [[nodiscard]] std::string_view name() const { return {name_, size_}; }
 
-template <typename IndexType>
-StreamDescriptor::Proto index_descriptor(StreamId stream_id, IndexType index_type,
-                                          std::initializer_list<FieldDescriptor::Proto> fields) {
-    std::vector<FieldDescriptor::Proto> vec{fields};
-    return index_descriptor(stream_id, index_type, folly::range(vec));
-}
+    [[nodiscard]] const TypeDescriptor& type() const { return type_; }
 
-template <typename IndexType, typename RangeType>
-arcticdb::proto::descriptors::StreamDescriptor stream_descriptor(StreamId stream_id, IndexType idx, RangeType fields) {
-    arcticdb::proto::descriptors::StreamDescriptor output;
+    [[nodiscard]] TypeDescriptor* mutable_type_desc() { return &type_; }
 
-    util::check(fields.empty() || IndexType::field_count()== 0 || fields[0].name() != idx.field_proto(0).proto().name(), "Index fields already set");
+    TypeDescriptor& mutable_type() { return type_; }
 
-    set_id(output, stream_id);
-    set_index<IndexType>(output);
-    for(auto i = 0u; i < IndexType::field_count(); ++i) {
-        auto idx_field = output.mutable_fields()->Add();
-        idx_field->CopyFrom(idx.field_proto(i).proto()); //TODO move?
+    [[nodiscard]] FieldRef ref() const { return {type_, name()}; }
+
+    void set(TypeDescriptor type, std::string_view name) {
+        type_ = type;
+        size_ = name.size();
+        // There are always two characters, so we need to set the second in case of a one-letter column name
+        name_[1] = 0;
+        memcpy(name_, name.data(), size_);
     }
 
-    for(auto&& field : fields) {
-        auto new_field = output.mutable_fields()->Add();
-        new_field->CopyFrom(field); //TODO move?
+    friend bool operator<(const Field& l, const Field& r) {
+        const auto l_data_type = l.type().data_type();
+        const auto r_data_type = r.type().data_type();
+        const auto l_dim = l.type().dimension();
+        const auto r_dim = r.type().dimension();
+        const auto l_name = l.name();
+        const auto r_name = r.name();
+        auto lt = std::tie(l_name, l_data_type, l_dim);
+        auto rt = std::tie(r_name, r_data_type, r_dim);
+        return lt < rt;
+    }
+};
+#pragma pack(pop)
+
+struct FieldWrapper {
+    std::vector<uint8_t> data_;
+    FieldWrapper(TypeDescriptor type, std::string_view name) : data_(Field::calc_size(name)) {
+        mutable_field().set(type, name);
     }
 
-    return output;
+    const Field& field() const { return *reinterpret_cast<const Field*>(data_.data()); }
+
+    const TypeDescriptor& type() const { return field().type(); }
+
+    const std::string_view name() const { return field().name(); }
+
+  private:
+    Field& mutable_field() { return *reinterpret_cast<Field*>(data_.data()); }
+};
+
+inline FieldRef scalar_field(DataType type, std::string_view name) {
+    return {TypeDescriptor{type, Dimension::Dim0}, name};
 }
 
-template <typename IndexType>
-StreamDescriptor::Proto stream_descriptor(StreamId stream_id, IndexType index_type,
-                                           std::initializer_list<FieldDescriptor::Proto> fields) {
-    std::vector<FieldDescriptor::Proto> vec{fields};
-    return stream_descriptor(stream_id, index_type, folly::range(vec));
+template<typename Callable>
+auto visit_field(const Field& field, Callable&& c) {
+    return field.type().visit_tag(std::forward<Callable>(c));
 }
 
-inline TypeDescriptor stream_id_descriptor(const StreamId &stream_id) {
-    return std::holds_alternative<NumericId>(stream_id) ?
-           TypeDescriptor(DataType::UINT64, 0) :
-           TypeDescriptor(DataType::ASCII_DYNAMIC64, 0);
-}
+inline bool operator==(const Field& l, const Field& r) { return l.type() == r.type() && l.name() == r.name(); }
 
-inline DataType stream_id_data_type(const StreamId &stream_id) {
-    return std::holds_alternative<NumericId>(stream_id) ? DataType::UINT64 : DataType::ASCII_DYNAMIC64;
-}
+inline bool operator!=(const Field& l, const Field& r) { return !(l == r); }
 
-// N.B. this is inefficient and retained for testing
-template <typename RangeType>
-StreamDescriptor::FieldsCollection fields_proto_from_range(const RangeType& fields) {
-    StreamDescriptor::FieldsCollection output;
-    for(const auto& field : fields) {
-        auto ptr = output.Add();
-        ptr->CopyFrom(field.proto());
-    }
-    return output;
-}
-
-using UnicodeType = Py_UNICODE;
+} // namespace entity
 
 } // namespace arcticdb
 
 // StreamId ordering - numbers before strings
 namespace std {
-template<>
-struct less<arcticdb::entity::StreamId> {
 
-    bool operator()(const arcticdb::entity::StreamId &left, const arcticdb::entity::StreamId &right) const {
-        using namespace arcticdb::entity;
+template<>
+struct less<arcticdb::StreamId> {
+    bool operator()(const arcticdb::StreamId& left, const arcticdb::StreamId& right) const {
+        using namespace arcticdb;
         if (std::holds_alternative<NumericId>(left)) {
             if (std::holds_alternative<NumericId>(right))
                 return left < right;
@@ -927,7 +692,56 @@ struct less<arcticdb::entity::StreamId> {
         }
     }
 };
-}
+
+} // namespace std
+
+namespace fmt {
+
+using namespace arcticdb::entity;
+
+template<>
+struct formatter<FieldRef> {
+
+    template<typename ParseContext>
+    constexpr auto parse(ParseContext& ctx) {
+        return ctx.begin();
+    }
+
+    template<typename FormatContext>
+    auto format(const FieldRef& f, FormatContext& ctx) const {
+        return fmt::format_to(ctx.out(), "{}: {}", f.type_, f.name_);
+    }
+};
+
+template<>
+struct formatter<FieldWrapper> {
+
+    template<typename ParseContext>
+    constexpr auto parse(ParseContext& ctx) {
+        return ctx.begin();
+    }
+
+    template<typename FormatContext>
+    auto format(const FieldWrapper& f, FormatContext& ctx) const {
+        return fmt::format_to(ctx.out(), "{}: {}", f.type(), f.name());
+    }
+};
+
+template<>
+struct formatter<ValueType> {
+
+    template<typename ParseContext>
+    constexpr auto parse(ParseContext& ctx) {
+        return ctx.begin();
+    }
+
+    template<typename FormatContext>
+    auto format(const ValueType& vt, FormatContext& ctx) const {
+        return fmt::format_to(ctx.out(), "{}", value_type_to_str(vt));
+    }
+};
+
+} // namespace fmt
 
 #define ARCTICDB_TYPES_H_
-#include <arcticdb/entity/types-inl.hpp>
+#include "types-inl.hpp"

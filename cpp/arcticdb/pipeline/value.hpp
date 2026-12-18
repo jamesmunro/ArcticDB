@@ -1,147 +1,158 @@
-/* Copyright 2023 Man Group Operations Limited
+/* Copyright 2026 Man Group Operations Limited
  *
  * Use of this software is governed by the Business Source License 1.1 included in the file licenses/BSL.txt.
  *
- * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software will be governed by the Apache License, version 2.0.
+ * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software
+ * will be governed by the Apache License, version 2.0.
  */
 
 #pragma once
 
 #include <arcticdb/entity/types.hpp>
+#include <arcticdb/util/format_date.hpp>
 
 namespace arcticdb {
 
 using namespace arcticdb::entity;
 
-struct ValueIterator {
-    ValueIterator(char* data) :
-        data_(data) {
-    }
-
-    bool finished() const {
-        return false;
-    }
-
-    uint8_t* value() const {
-        return reinterpret_cast<uint8_t *>(data_);
-    }
-
-    void next() {}
-
-    char* data_;
-};
-
 struct Value {
     Value() = default;
-    DataType data_type_;
-    char data_[8];
-    size_t len_ = 0;
 
-    template <typename T>
-    Value(T t) {
+    template<typename T>
+    requires(!std::convertible_to<T, std::string_view>)
+    explicit Value(T t) : Value(t, DataType::UNKNOWN) {}
+
+    template<typename T>
+    requires(!std::convertible_to<T, std::string_view>)
+    explicit Value(T t, const DataType data_type) : data_type_(data_type) {
         *reinterpret_cast<T*>(&data_) = t;
     }
 
-    Value(const Value& other) :
-        data_type_(other.data_type_){
-        if(is_sequence_type(other.data_type_))
-            assign_string(*other.str_data(), other.len_);
-        else
-            memcpy(data_, other.data_, 8);
+    explicit Value(const std::string_view string_data, const DataType data_type) : data_type_(data_type) {
+        assign_string(string_data.data(), string_data.size());
     }
 
-    ValueIterator get_iterator() {
-        return {data_};
+    Value(const Value& other) : data_type_(other.data_type_) { assign(other); }
+
+    Value(Value&& other) noexcept : data_type_(other.data_type_), len_(other.len_) {
+        data_ = other.data_;
+        other.data_type_ = DataType::UNKNOWN;
     }
 
-    template <typename T>
-    T get() const {
-        return *reinterpret_cast<const T*>(&data_);
+    Value& operator=(const Value& other) {
+        free_data();
+        data_type_ = other.data_type_;
+        assign(other);
+        return *this;
     }
 
-    template <typename T>
+    Value& operator=(Value&& other) noexcept {
+        free_data();
+        data_type_ = other.data_type();
+        data_ = other.data_;
+
+        other.data_type_ = DataType::UNKNOWN;
+        return *this;
+    }
+
+    ~Value() noexcept { free_data(); }
+
+    [[nodiscard]] bool operator==(const Value& other) const {
+        if (data_type_ != other.data_type_) {
+            return false;
+        }
+        if (!has_sequence_type()) {
+            return details::visit_type(data_type_, [&, this]<typename TypeTag>(TypeTag) {
+                using raw_type = typename TypeTag::raw_type;
+                return get<raw_type>() == other.get<raw_type>();
+            });
+        }
+        return len_ == other.len_ && strcmp(*str_data(), *other.str_data()) == 0;
+    }
+
+    template<typename T>
+    [[nodiscard]] T get() const {
+        return *reinterpret_cast<const T*>(data_.data());
+    }
+
+    template<typename T>
     void set(T t) {
-        *reinterpret_cast<T*>(data_) = t;
+        ARCTICDB_DEBUG_CHECK(
+                ErrorCode::E_ASSERTION_FAILURE,
+                details::visit_type(
+                        data_type_,
+                        []<typename TypeTag>(TypeTag) {
+                            return std::is_same_v<std::decay_t<T>, typename TypeTag::raw_type>;
+                        }
+                ),
+                "Value type of type {} cannot represent {}",
+                data_type_,
+                t
+        );
+        *reinterpret_cast<T*>(data_.data()) = t;
     }
 
-    TypeDescriptor type() const {
-        return make_scalar_type(data_type_);
+    [[nodiscard]] char** str_data() { return reinterpret_cast<char**>(data_.data()); }
+
+    [[nodiscard]] const char* const* str_data() const { return reinterpret_cast<const char* const*>(data_.data()); }
+
+    [[nodiscard]] size_t len() const { return len_; }
+
+    template<typename RawType>
+    [[nodiscard]] std::string to_string() const {
+        if (has_sequence_type()) {
+            return "\"" + std::string(*str_data(), len()) + "\"";
+        } else if (is_time_type(data_type_)) {
+            // The offset of a tz-aware input is discarded before the Value is built, so this is the UTC instant.
+            return util::format_timestamp(get<timestamp>());
+        } else {
+            return fmt::format("{}", get<RawType>());
+        }
     }
 
-    char** str_data() {
-        return reinterpret_cast<char**>(data_);
+    [[nodiscard]] bool has_sequence_type() const { return is_sequence_type(data_type_); }
+
+    [[nodiscard]] TypeDescriptor descriptor() const { return make_scalar_type(data_type_); }
+
+    [[nodiscard]] DataType data_type() const { return data_type_; }
+
+    [[nodiscard]] bool is_nan() const {
+        return details::visit_type(data_type_, [this]<typename TagType>(TagType) -> bool {
+            using RawType = typename TagType::raw_type;
+            if constexpr (std::is_floating_point_v<RawType>) {
+                return std::isnan(get<RawType>());
+            }
+            return false;
+        });
     }
 
-    const char* const* str_data() const {
-        return reinterpret_cast<const char* const *>(data_);
-    }
-
-    size_t len() const {
-        return len_;
-    }
-
-    void assign_string(const char* c, size_t len) {
-        auto data = new char[len + 1];
+  private:
+    void assign_string(const char* c, const size_t len) {
+        const auto data = new char[len + 1];
         memcpy(data, c, len);
-        data[len] = 0;
+        data[len] = '\0';
         *str_data() = data;
         len_ = len;
     }
 
-    void assign_string(const std::string& str) {
-        len_ = str.size();
-        auto data = new char[len_ + 1];
-        memset(data, 0, len_ + 1);
-        memcpy(data, str.data(), str.size()) ;
-
-        *str_data() = data;
-    }
-
-    void assign_utf32_string(const char* chr, size_t len) {
-        len_ = len * UNICODE_WIDTH;
-        auto data = new char[len_ + 1];
-        memset(data, 0, len_ + 1);
-        auto pos = data;
-        for (auto c = 0u; c < len; ++c) {
-            *pos = *chr++;
-            pos += UNICODE_WIDTH;
+    void assign(const Value& other) {
+        if (is_sequence_type(other.data_type_)) {
+            assign_string(*other.str_data(), other.len_);
+        } else {
+            data_ = other.data_;
         }
-        *str_data() = data;
     }
 
-    void assign_padded_utf32_string(const char* chr, size_t len, size_t buffer_len) {
-        len_ = std::max(len * UNICODE_WIDTH, buffer_len);
-        auto data = new char[len_ + 1];
-        memset(data, 0, len_);
-        auto pos = data;
-        for (auto c = 0u; c < len; ++c) {
-            *pos = *chr++;
-            pos += UNICODE_WIDTH;
-        }
-        *str_data() = data;
-    }
-
-    ~Value() {
-        if(has_sequence_type())
+    void free_data() {
+        if (has_sequence_type()) {
             delete[] *str_data();
+        }
     }
 
-    bool has_sequence_type() const {
-        return is_sequence_type(data_type_);
-    }
-
-    auto descriptor() {
-        return TypeDescriptor {data_type_, Dimension::Dim0};
-    }
+    DataType data_type_ = DataType::UNKNOWN;
+    std::array<uint8_t, 8> data_{};
+    size_t len_ = 0;
 };
-
-inline Value convert_to_utf32(const Value& other) {
-    Value output;
-    util::check(other.has_sequence_type(), "Can't convert value of non-sequence type to utf32");
-    output.assign_utf32_string(*other.str_data(), other.len());
-    output.data_type_ = DataType::UTF_FIXED64;
-    return output;
-}
 
 template<typename T>
 Value construct_value(T val) {
@@ -149,13 +160,10 @@ Value construct_value(T val) {
     return Value{};
 }
 
-#define VALUE_CONSTRUCT(__T__, __DT__)  \
-   template<> \
-    inline Value construct_value(__T__ val) { \
-        Value value; \
-        value.data_type_ = DataType::__DT__; \
-        *(reinterpret_cast<__T__ *>(&(value.data_))) = val; \
-        return value; \
+#define VALUE_CONSTRUCT(__T__, __DT__)                                                                                 \
+    template<>                                                                                                         \
+    inline Value construct_value(__T__ val) {                                                                          \
+        return Value{val, DataType::__DT__};                                                                           \
     }
 
 VALUE_CONSTRUCT(bool, BOOL8)
@@ -170,19 +178,9 @@ VALUE_CONSTRUCT(int64_t, INT64)
 VALUE_CONSTRUCT(float, FLOAT32)
 VALUE_CONSTRUCT(double, FLOAT64)
 
-inline Value construct_string_value(const std::string& str) {
-    Value value;
-    value.data_type_ = DataType::UTF_DYNAMIC64;
-    value.assign_string(str);
-    return value;
-}
+inline Value construct_timestamp_value(const timestamp ts) { return Value{ts, DataType::NANOSECONDS_UTC64}; }
 
-inline Value construct_string_value_from_char(const char* c, size_t len, DataType data_type) {
-    Value value;
-    value.data_type_ = data_type;
-    value.assign_string(c, len);
-    return value;
-}
+inline Value construct_string_value(const std::string& str) { return Value{str, DataType::UTF_DYNAMIC64}; }
 
 inline std::optional<std::string> ascii_to_padded_utf32(std::string_view str, size_t width) {
     if (str.size() * arcticdb::entity::UNICODE_WIDTH > width)
@@ -190,11 +188,11 @@ inline std::optional<std::string> ascii_to_padded_utf32(std::string_view str, si
     std::string rv(width, '\0');
     auto input = str.data();
     auto output = rv.data();
-    for ([[maybe_unused]] const auto& c: str) {
+    for ([[maybe_unused]] const auto& c : str) {
         *output = *input++;
         output += arcticdb::entity::UNICODE_WIDTH;
     }
     return rv;
 }
 
-} //namespace arcticdb
+} // namespace arcticdb

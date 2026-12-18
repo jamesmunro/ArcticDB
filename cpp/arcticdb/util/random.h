@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <algorithm>
 #include <random>
+#include <array>
 #include <arcticdb/util/preconditions.hpp>
 
 /* The state must be seeded so that it is not all zero */
@@ -42,7 +43,7 @@ inline double random_double() {
 }
 
 inline double random_probability() {
-    return double(random_int()) / std::numeric_limits< uint64_t >::max();
+    return double(random_int()) / static_cast<double>(std::numeric_limits< uint64_t >::max());
 }
 
 inline char random_char() {

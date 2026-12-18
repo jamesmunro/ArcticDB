@@ -1,8 +1,9 @@
-/* Copyright 2023 Man Group Operations Limited
+/* Copyright 2026 Man Group Operations Limited
  *
  * Use of this software is governed by the Business Source License 1.1 included in the file licenses/BSL.txt.
  *
- * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software will be governed by the Apache License, version 2.0.
+ * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software
+ * will be governed by the Apache License, version 2.0.
  */
 
 #pragma once
@@ -22,161 +23,160 @@ using TimestampRange = std::pair<timestamp, timestamp>;
 
 using NumericIndex = timestamp;
 using StringIndex = std::string;
-using IndexValue = std::variant<NumericIndex, StringIndex>;
+using UnsignedIndex = uint64_t;
+using IndexValue = std::variant<NumericIndex, StringIndex, UnsignedIndex>;
 
 /** The IndexValue variant holds NumericIndex=timestamp=int64_t but is also used to store sizes up to uint64, so needs
     safe conversion. See also safe_convert_to_numeric_id. */
 inline NumericIndex safe_convert_to_numeric_index(uint64_t input, const char* input_name) {
-    util::check(input <= static_cast<uint64_t>(std::numeric_limits<NumericIndex>::max()),
-        "{} greater than 2^63 is not supported.", input_name);
+    util::check(
+            input <= static_cast<uint64_t>(std::numeric_limits<NumericIndex>::max()),
+            "{} greater than 2^63 is not supported.",
+            input_name
+    );
     return static_cast<NumericIndex>(input);
 }
 
 inline std::string tokenized_index(const IndexValue& val) {
-    return util::variant_match(val,
-                               [] (const NumericIndex& num) {
-        return fmt::format("{}", *reinterpret_cast<const uint64_t*>(&num));
-        },
-        [](const StringIndex& str) {
-        return str;
-    });
+    return util::variant_match(
+            val,
+            [](const NumericIndex& num) { return fmt::format("{}", *reinterpret_cast<const uint64_t*>(&num)); },
+            [](const StringIndex& str) { return str; }
+    );
 }
 
+inline bool intersects(const TimestampRange& left, const TimestampRange& right) {
+    return left.first <= right.second && left.second >= right.first;
+}
+
+inline bool contains(const TimestampRange& range, timestamp point) {
+    return point >= range.first && point <= range.second;
+}
 
 struct IndexRange {
     IndexValue start_;
     IndexValue end_;
-    bool specified_;
+    bool specified_ = false;
+    bool start_closed_ = true;
+    bool end_closed_ = true;
 
-    bool start_closed_;
-    bool end_closed_;
+    IndexRange() = default;
 
-    IndexRange() : specified_(false), start_closed_(true), end_closed_(true) {}
+    IndexRange(IndexValue start, IndexValue end) : start_(std::move(start)), end_(std::move(end)), specified_(true) {}
 
-    IndexRange(IndexValue start, IndexValue end) :
-        start_(std::move(start)),
-        end_(std::move(end)),
-        specified_(true),
-        start_closed_(true),
-        end_closed_(true) {
-    }
+    explicit IndexRange(const TimestampRange& rg) : start_(rg.first), end_(rg.second), specified_(true) {}
 
-    explicit IndexRange(const TimestampRange &rg) :
-        start_(rg.first),
-        end_(rg.second),
-        specified_(true),
-        start_closed_(true),
-        end_closed_(true) {
+    operator TimestampRange() const {
+        util::check(
+                std::holds_alternative<NumericIndex>(start_) && std::holds_alternative<NumericIndex>(end_),
+                "Can't get timestamp range from non-numeric index"
+        );
+        return {std::get<timestamp>(start_), std::get<timestamp>(end_)};
     }
 
     // Indices of non-matching types will always be excluded, might want to assert though
     // as this should never happen
-    bool accept(const IndexValue &index) {
-        if (!specified_)
-            return true;
+    bool accept(const IndexValue& index);
 
-        if (index >= start_ && index <= end_) {
-            ARCTICDB_DEBUG(log::inmem(), "Returning index {} which is in range {}", index, *this);
-            return true;
-        }
-
-        ARCTICDB_DEBUG(log::inmem(), "Filtered index {} as it was not in range {}", index, *this);
-        return false;
-    }
+    // TODO: So many of these functions don't verify they are using the expected values of `start_inclusive` or
+    // `end_inclusive`. We should fix them and make `start_` and `end_` private and make them only accessible through
+    // functions like `inclusive_end()`.
 
     // N.B. Convenience function, variant construction will be too expensive for tight loops
-    friend bool intersects(const IndexRange &left, const IndexRange& right) {
+    friend bool intersects(const IndexRange& left, const IndexRange& right) {
         if (!left.specified_ || !right.specified_)
             return true;
 
         return left.start_ <= right.end_ && left.end_ >= right.start_;
     }
 
-    friend bool intersects(const IndexRange &rg, const IndexValue &start, const IndexValue &end) {
+    friend bool closed_aware_intersects(const IndexRange& left, const IndexRange& right) {
+        return left.inclusive_start() <= right.inclusive_end() && left.inclusive_end() >= right.inclusive_start();
+    }
+
+    friend bool intersects(const IndexRange& rg, const IndexValue& start, const IndexValue& end) {
         if (!rg.specified_)
             return true;
 
         return rg.start_ <= end && rg.end_ >= start;
     }
 
-    friend bool overlaps(const IndexRange &left, const IndexRange& right) {
+    friend bool overlaps(const IndexRange& left, const IndexRange& right) {
         if (!left.specified_ || !right.specified_)
             return true;
 
         return left.start_ == right.start_ && left.end_ == right.end_;
     }
 
-    void adjust_start(const IndexValue &index_value) {
-        std::visit(util::overload{
-                [that = this](const auto &start, const auto &val) {
-                    if constexpr(std::is_same_v<std::decay_t<decltype(start)>, std::decay_t<decltype(val)>>) {
-                        that->start_ = std::min(start, val);
-                    } else {
-                        util::raise_rte("Type mismatch in update");
-                    }
-                }}, start_, index_value);
+    IndexValue inclusive_end() const {
+        if (std::holds_alternative<NumericIndex>(end_) && !end_closed_) {
+            return NumericIndex(std::get<NumericIndex>(end_) - 1);
+        }
+        return end_;
     }
 
-    void adjust_end(const IndexValue &index_value) {
-        std::visit(util::overload{
-                [that = this](const auto &end, const auto &val) {
-                    if constexpr(std::is_same_v<std::decay_t<decltype(end)>, std::decay_t<decltype(val)>>) {
-                        that->end_ = std::min(end, val);
-                    } else {
-                        util::raise_rte("Type mismatch in update");
-                    }
-                }}, end_, index_value);
+    IndexValue inclusive_start() const {
+        if (std::holds_alternative<NumericIndex>(start_) && !start_closed_) {
+            return NumericIndex(std::get<NumericIndex>(start_) + 1);
+        }
+        return start_;
     }
 
-    void adjust_open_closed_interval() {
-        util::variant_match(start_,
-                            [that = this](const NumericIndex &start) mutable {
-                                if (!that->start_closed_)
-                                    that->start_ = IndexValue{start + 1};
-                            },
-                            [](const auto &) {
-                            });
-
-        util::variant_match(end_,
-                            [that = this](const NumericIndex &end) {
-                                if (!that->end_closed_)
-                                    that->end_ = IndexValue{end - 1};
-                            },
-                            [](const auto &) {
-                            }
-        );
-    }
+    bool empty() const { return inclusive_start() > inclusive_end(); }
 };
 
 inline IndexRange unspecified_range() { return {}; }
 
-inline IndexRange universal_range(){ return IndexRange{std::numeric_limits<timestamp>::min(), std::numeric_limits<timestamp>::max()} ;}
+inline IndexRange universal_range() {
+    return IndexRange{std::numeric_limits<timestamp>::min(), std::numeric_limits<timestamp>::max()};
+}
 
-} //namespace arcticdb::entity
+} // namespace arcticdb::entity
 
 namespace fmt {
-using namespace arcticdb::entity;
 
 template<>
-struct formatter<TimestampRange> {
+struct formatter<arcticdb::entity::TimestampRange> {
     template<typename ParseContext>
-    constexpr auto parse(ParseContext &ctx) { return ctx.begin(); }
+    constexpr auto parse(ParseContext& ctx) {
+        return ctx.begin();
+    }
 
     template<typename FormatContext>
-    auto format(const TimestampRange &r, FormatContext &ctx) const {
-        return format_to(ctx.out(), "{}-{}", r.first, r.second);
+    auto format(const arcticdb::entity::TimestampRange& r, FormatContext& ctx) const {
+        return fmt::format_to(ctx.out(), "{}-{}", r.first, r.second);
     }
 };
 
 template<>
-struct formatter<IndexRange> {
+struct formatter<arcticdb::entity::IndexRange> {
     template<typename ParseContext>
-    constexpr auto parse(ParseContext &ctx) { return ctx.begin(); }
+    constexpr auto parse(ParseContext& ctx) {
+        return ctx.begin();
+    }
 
     template<typename FormatContext>
-    auto format(const IndexRange &r, FormatContext &ctx) const {
-        return format_to(ctx.out(), "{}-{}", r.start_, r.end_);
+    auto format(const arcticdb::entity::IndexRange& r, FormatContext& ctx) const {
+        return fmt::format_to(ctx.out(), "{}-{}", r.start_, r.end_);
     }
 };
 
-} //namespace fmt
+} // namespace fmt
+
+namespace arcticdb::entity {
+
+// Note: this needs to be defined after formatters.
+inline bool IndexRange::accept(const IndexValue& index) {
+    if (!specified_)
+        return true;
+
+    if (index >= start_ && index <= end_) {
+        ARCTICDB_DEBUG(log::inmem(), "Returning index {} which is in range {}", index, *this);
+        return true;
+    }
+
+    ARCTICDB_DEBUG(log::inmem(), "Filtered index {} as it was not in range {}", index, *this);
+    return false;
+}
+
+} // namespace arcticdb::entity

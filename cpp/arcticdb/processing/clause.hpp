@@ -1,462 +1,859 @@
-/* Copyright 2023 Man Group Operations Limited
+/* Copyright 2026 Man Group Operations Limited
  *
  * Use of this software is governed by the Business Source License 1.1 included in the file licenses/BSL.txt.
  *
- * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software will be governed by the Apache License, version 2.0.
+ * As of the Change Date specified in that file, in accordance with the Business Source License, use of this software
+ * will be governed by the Apache License, version 2.0.
  */
 
 #pragma once
 
-#include <arcticdb/entity/key.hpp>
-#include <arcticdb/column_store/column.hpp>
-#include <arcticdb/pipeline/value.hpp>
-#include <arcticdb/processing/execution_context.hpp>
+#include <arcticdb/pipeline/frame_slice.hpp>
+#include <arcticdb/processing/expression_context.hpp>
 #include <arcticdb/processing/expression_node.hpp>
-#include <arcticdb/processing/processing_segment.hpp>
 #include <arcticdb/entity/types.hpp>
-#include <arcticdb/processing/aggregation.hpp>
-#include <arcticdb/processing/grouper.hpp>
+#include <arcticdb/processing/clause_utils.hpp>
+#include <arcticdb/processing/named_aggregator.hpp>
+#include <arcticdb/processing/aggregation_interface.hpp>
+#include <arcticdb/processing/processing_unit.hpp>
 #include <arcticdb/stream/aggregator.hpp>
-#include <arcticdb/util/movable_priority_queue.hpp>
-#include <arcticdb/stream/merge.hpp>
-#include <arcticdb/pipeline/index_utils.hpp>
-#include <arcticdb/util/composite.hpp>
-
 #include <folly/Poly.h>
-#include <folly/futures/Future.h>
+#include <arcticdb/pipeline/pipeline_common.hpp>
+#include <arcticdb/version/merge_options.hpp>
+#include <arcticdb/util/string_utils.hpp>
+#include <arcticdb/util/type_traits.hpp>
 
+#include <optional>
 #include <vector>
-#include <unordered_map>
 #include <string>
 #include <variant>
 #include <memory>
-#include <atomic>
+#include <ranges>
 
 namespace arcticdb {
+
+using RangesAndKey = pipelines::RangesAndKey;
+using SliceAndKey = pipelines::SliceAndKey;
+
+namespace stream {
+struct PartialKey;
+} // namespace stream
+
+namespace pipelines {
+struct InputFrame;
+}
+
+class DeDupMap;
 
 struct IClause {
     template<class Base>
     struct Interface : Base {
-        [[nodiscard]] Composite<ProcessingSegment>
-        process(std::shared_ptr<Store> store, Composite<ProcessingSegment> &&segs) const {
-            return std::move(folly::poly_call<0>(*this, store, std::move(segs)));
+        // Reorders ranges_and_keys into the order they should be queued up to be read from storage.
+        // Returns a vector where each element is a vector of indexes into ranges_and_keys representing the segments
+        // needed for one ProcessingUnit.
+        [[nodiscard]] std::vector<std::vector<size_t>> structure_for_processing(
+                std::vector<RangesAndKey>& ranges_and_keys
+        ) {
+            return folly::poly_call<0>(*this, ranges_and_keys);
         }
 
-        [[nodiscard]] std::optional<std::vector<Composite<ProcessingSegment>>> repartition(
-                [[maybe_unused]] std::vector<Composite<ProcessingSegment>> &&comps) const {
-            return folly::poly_call<1>(*this, std::move(comps));
+        [[nodiscard]] std::vector<std::vector<EntityId>> structure_for_processing(
+                std::vector<std::vector<EntityId>>&& entity_ids_vec
+        ) {
+            return folly::poly_call<1>(*this, std::move(entity_ids_vec));
         }
 
-        [[nodiscard]] bool requires_repartition() const { return folly::poly_call<2>(*this); }
+        [[nodiscard]] std::vector<EntityId> process(std::vector<EntityId>&& entity_ids) const {
+            return folly::poly_call<2>(*this, std::move(entity_ids));
+        }
 
-        [[nodiscard]] std::shared_ptr<ExecutionContext> execution_context() const { return folly::poly_call<3>(*this); }
+        [[nodiscard]] const ClauseInfo& clause_info() const { return folly::poly_call<3>(*this); };
+
+        void set_processing_config(const ProcessingConfig& processing_config) {
+            folly::poly_call<4>(*this, processing_config);
+        }
+
+        void set_component_manager(std::shared_ptr<ComponentManager> component_manager) {
+            folly::poly_call<5>(*this, component_manager);
+        }
+
+        FrameSchema modify_schema(FrameSchema&& schema) const { return folly::poly_call<6>(*this, std::move(schema)); }
+
+        FrameSchema join_schemas(std::vector<FrameSchema>&& input_schemas) const {
+            return folly::poly_call<7>(*this, std::move(input_schemas));
+        }
     };
 
     template<class T>
-    using Members = folly::PolyMembers<&T::process, &T::repartition, &T::requires_repartition, &T::execution_context>;
+    using Members = folly::PolyMembers<
+            folly::sig<std::vector<std::vector<size_t>>(std::vector<RangesAndKey>&)>(&T::structure_for_processing),
+            folly::sig<std::vector<std::vector<EntityId>>(std::vector<std::vector<EntityId>>&&)>(
+                    &T::structure_for_processing
+            ),
+            &T::process, &T::clause_info, &T::set_processing_config, &T::set_component_manager, &T::modify_schema,
+            &T::join_schemas>;
 };
 
 using Clause = folly::Poly<IClause>;
 
-std::vector<Composite<ProcessingSegment>> single_partition(std::vector<Composite<ProcessingSegment>> &&segs);
+template<typename ClauseType>
+bool is(const std::shared_ptr<Clause>& clause) {
+    return folly::poly_type(*clause) == typeid(ClauseType);
+}
 
-struct FilterClause {
-    std::shared_ptr<ExecutionContext> execution_context_;
+FrameSchema modify_schema(FrameSchema&& schema, const std::vector<std::shared_ptr<Clause>>& clauses);
 
-    explicit FilterClause(std::shared_ptr<ExecutionContext> execution_context) :
-        execution_context_(std::move(execution_context)) {
+struct PassthroughClause {
+    ClauseInfo clause_info_;
+
+    PassthroughClause() = default;
+    ARCTICDB_MOVE_COPY_DEFAULT(PassthroughClause)
+
+    [[nodiscard]] std::vector<std::vector<size_t>> structure_for_processing(std::vector<RangesAndKey>& ranges_and_keys
+    ) {
+        return structure_by_row_slice(ranges_and_keys); // TODO: No structuring?
     }
 
-    [[nodiscard]] Composite<ProcessingSegment>
-    process(std::shared_ptr<Store> store, Composite<ProcessingSegment> &&p) const;
+    [[nodiscard]] std::vector<std::vector<EntityId>> structure_for_processing(
+            std::vector<std::vector<EntityId>>&& entity_ids_vec
+    ) {
+        return entity_ids_vec; // TODO: structure by row slice?
+    }
 
-    [[nodiscard]] std::shared_ptr<ExecutionContext> execution_context() const { return execution_context_; }
+    [[nodiscard]] std::vector<EntityId> process(std::vector<EntityId>&& entity_ids) const;
 
-    [[nodiscard]] bool requires_repartition() const { return false; }
+    [[nodiscard]] const ClauseInfo& clause_info() const { return clause_info_; }
 
-    [[nodiscard]] std::optional<std::vector<Composite<ProcessingSegment>>>
-    repartition([[maybe_unused]] std::vector<Composite<ProcessingSegment>> &&) const { return std::nullopt; }
+    void set_processing_config(ARCTICDB_UNUSED const ProcessingConfig&) {}
+
+    void set_component_manager(ARCTICDB_UNUSED std::shared_ptr<ComponentManager>) {}
+
+    FrameSchema modify_schema(FrameSchema&& schema) const { return schema; }
+
+    FrameSchema join_schemas(std::vector<FrameSchema>&&) const {
+        util::raise_rte("PassThroughClause::join_schemas should never be called");
+    }
 };
 
-/**
- * Hacky short-cut to reduce memory usage for head(). Very similar to how FilterClause above works.
- * Limitations:
- * - Must be the only Clause (otherwise may return wrong results)
- * - If the n is so big that multiple RowRanges/ProcessingSegments are passed in then much more state tracking is
- * required than what is reasonable for a stop-gap, so this optimisation just disables itself.
- */
-struct RowNumberLimitClause {
-    size_t n;
+struct FilterClause {
+    ClauseInfo clause_info_;
+    std::shared_ptr<ComponentManager> component_manager_;
+    std::shared_ptr<ExpressionContext> expression_context_;
+    PipelineOptimisation optimisation_;
 
-    explicit RowNumberLimitClause(size_t n) : n(n) {}
-
-    [[nodiscard]] Composite<ProcessingSegment>
-    process(std::shared_ptr<Store> store, Composite<ProcessingSegment> &&p) const {
-        auto procs = std::move(p);
-        procs.broadcast([&store, this](ProcessingSegment &proc) {
-            auto row_range = proc.data()[0].slice_.row_range;
-            if (row_range.start() == 0ULL && row_range.end() > n) {
-                util::BitSet bv(static_cast<util::BitSet::size_type>(row_range.diff()));
-                bv.set_range(0, bv_size(n));
-                proc.apply_filter(bv, store);
-            } else if (!warning_shown) {
-                warning_shown = true;
-                log::version().info("RowNumberLimitFilter bypassed because rows.start() == {}", row_range.start());
-            }
-        });
-        return procs;
+    explicit FilterClause(
+            std::unordered_set<std::string> input_columns, ExpressionContext expression_context,
+            std::optional<PipelineOptimisation> optimisation
+    ) :
+        expression_context_(std::make_shared<ExpressionContext>(std::move(expression_context))),
+        optimisation_(optimisation.value_or(PipelineOptimisation::SPEED)) {
+        user_input::check<ErrorCode::E_INVALID_USER_ARGUMENT>(
+                expression_context_->root_ && expression_context_->root_->is_operation(),
+                "FilterClause AST would produce a column, not a bitset"
+        );
+        clause_info_.input_columns_ = std::move(input_columns);
     }
 
-    [[nodiscard]] std::shared_ptr<ExecutionContext> execution_context() const { return nullptr; }
+    FilterClause() = delete;
 
-    mutable bool warning_shown = false; // folly::Poly can't deal with atomic_bool
-    [[nodiscard]] bool requires_repartition() const { return false; }
+    ARCTICDB_MOVE_COPY_DEFAULT(FilterClause)
 
-    [[nodiscard]] std::optional<std::vector<Composite<ProcessingSegment>>>
-    repartition([[maybe_unused]] std::vector<Composite<ProcessingSegment>> &&) const { return std::nullopt; }
+    [[nodiscard]] std::vector<std::vector<size_t>> structure_for_processing(std::vector<RangesAndKey>& ranges_and_keys
+    ) {
+        return structure_by_row_slice(ranges_and_keys);
+    }
+
+    [[nodiscard]] std::vector<std::vector<EntityId>> structure_for_processing(
+            std::vector<std::vector<EntityId>>&& entity_ids_vec
+    ) {
+        return structure_by_row_slice(*component_manager_, std::move(entity_ids_vec));
+    }
+
+    [[nodiscard]] std::vector<EntityId> process(std::vector<EntityId>&& entity_ids) const;
+
+    [[nodiscard]] const ClauseInfo& clause_info() const { return clause_info_; }
+
+    void set_processing_config(const ProcessingConfig& processing_config) {
+        expression_context_->dynamic_schema_ = processing_config.dynamic_schema_;
+    }
+
+    void set_component_manager(std::shared_ptr<ComponentManager> component_manager) {
+        component_manager_ = component_manager;
+    }
+
+    FrameSchema modify_schema(FrameSchema&& schema) const;
+
+    FrameSchema join_schemas(std::vector<FrameSchema>&&) const {
+        util::raise_rte("FilterClause::join_schemas should never be called");
+    }
+
+    [[nodiscard]] std::string to_string() const;
+
+    void set_pipeline_optimisation(PipelineOptimisation pipeline_optimisation) {
+        optimisation_ = pipeline_optimisation;
+    }
+};
+
+struct ProjectClause {
+    ClauseInfo clause_info_;
+    std::shared_ptr<ComponentManager> component_manager_;
+    std::string output_column_;
+    std::shared_ptr<ExpressionContext> expression_context_;
+
+    explicit ProjectClause(
+            std::unordered_set<std::string> input_columns, std::string output_column,
+            ExpressionContext expression_context
+    ) :
+        output_column_(std::move(output_column)),
+        expression_context_(std::make_shared<ExpressionContext>(std::move(expression_context))) {
+        user_input::check<ErrorCode::E_INVALID_USER_ARGUMENT>(
+                expression_context_->root_ &&
+                        (expression_context_->root_->is_operation() || expression_context_->root_->is_value()),
+                "ProjectClause AST would not produce a column"
+        );
+        clause_info_.input_columns_ = std::move(input_columns);
+    }
+
+    ProjectClause() = delete;
+
+    ARCTICDB_MOVE_COPY_DEFAULT(ProjectClause)
+
+    [[nodiscard]] std::vector<std::vector<size_t>> structure_for_processing(std::vector<RangesAndKey>& ranges_and_keys
+    ) {
+        return structure_by_row_slice(ranges_and_keys);
+    }
+
+    [[nodiscard]] std::vector<std::vector<EntityId>> structure_for_processing(
+            std::vector<std::vector<EntityId>>&& entity_ids_vec
+    ) {
+        return structure_by_row_slice(*component_manager_, std::move(entity_ids_vec));
+    }
+
+    [[nodiscard]] std::vector<EntityId> process(std::vector<EntityId>&& entity_ids) const;
+
+    [[nodiscard]] const ClauseInfo& clause_info() const { return clause_info_; }
+
+    void set_processing_config(const ProcessingConfig& processing_config) {
+        expression_context_->dynamic_schema_ = processing_config.dynamic_schema_;
+    }
+
+    void set_component_manager(std::shared_ptr<ComponentManager> component_manager) {
+        component_manager_ = component_manager;
+    }
+
+    FrameSchema modify_schema(FrameSchema&& schema) const;
+
+    FrameSchema join_schemas(std::vector<FrameSchema>&&) const {
+        util::raise_rte("ProjectClause::join_schemas should never be called");
+    }
+
+    [[nodiscard]] std::string to_string() const;
+
+  private:
+    void add_column(ProcessingUnit& proc, const ColumnWithStrings& col) const;
 };
 
 template<typename GrouperType, typename BucketizerType>
 struct PartitionClause {
-    std::shared_ptr<ExecutionContext> execution_context_;
+    ClauseInfo clause_info_;
+    std::shared_ptr<ComponentManager> component_manager_;
+    ProcessingConfig processing_config_;
+    std::string grouping_column_;
 
-    explicit PartitionClause(std::shared_ptr<ExecutionContext> execution_context) :
-            execution_context_(std::move(execution_context)) {
+    explicit PartitionClause(const std::string& grouping_column) : grouping_column_(grouping_column) {
+        clause_info_.input_columns_ = {grouping_column_};
+    }
+    PartitionClause() = delete;
+
+    ARCTICDB_MOVE_COPY_DEFAULT(PartitionClause)
+
+    [[nodiscard]] std::vector<std::vector<size_t>> structure_for_processing(std::vector<RangesAndKey>& ranges_and_keys
+    ) {
+        return structure_by_row_slice(ranges_and_keys);
     }
 
-    [[nodiscard]] Composite<ProcessingSegment>
-    process(std::shared_ptr<Store> store, Composite<ProcessingSegment> &&p) const {
-        Composite<ProcessingSegment> output;
+    [[nodiscard]] std::vector<std::vector<EntityId>> structure_for_processing(
+            std::vector<std::vector<EntityId>>&& entity_ids_vec
+    ) {
+        return structure_by_row_slice(*component_manager_, std::move(entity_ids_vec));
+    }
 
-        auto procs = std::move(p);
-        procs.broadcast([&output, &store, &execution_context = execution_context_](auto &proc) {
-            proc.set_execution_context(execution_context);
-            // TODO (AN-469): I would push all of the logic between here and calling partition_processing_segment down
-            // into partition_processing_segment, just passing the column name to group on, processing segment, and
-            // store in
-            auto partitioning_column = proc.get(ColumnName(execution_context->root_node_name_.value), store);
-            if (std::holds_alternative<ColumnWithStrings>(partitioning_column)) {
-                ColumnWithStrings col = std::get<ColumnWithStrings>(partitioning_column);
-
-                col.column_->type().visit_tag([&output, &proc, &col, &store](auto type_desc_tag) {
-                    using TypeDescriptorTag = decltype(type_desc_tag);
-
-                    using ResolvedGrouperType = typename GrouperType::template Grouper<TypeDescriptorTag>;
-
-                    auto grouper = std::make_shared<ResolvedGrouperType>(ResolvedGrouperType());
-                    // TODO (AN-469): We should put some thought into how to pick an appropriate value for num_buckets
-                    auto num_cores = std::thread::hardware_concurrency() == 0 ? 16 : std::thread::hardware_concurrency();
-                    auto num_buckets = ConfigsMap::instance()->get_int("Partition.NumBuckets", num_cores);
-                    auto bucketizer = std::make_shared<BucketizerType>(num_buckets);
-
-                    output.push_back(
-                            partition_processing_segment<ResolvedGrouperType, BucketizerType>(proc, col, store, grouper, bucketizer));
-                });
-            } else {
-                util::raise_rte("Expected single column from expression");
-            }
-        });
-
+    [[nodiscard]] std::vector<EntityId> process(std::vector<EntityId>&& entity_ids) const {
+        if (entity_ids.empty()) {
+            return {};
+        }
+        auto proc =
+                gather_entities<std::shared_ptr<SegmentInMemory>, std::shared_ptr<RowRange>, std::shared_ptr<ColRange>>(
+                        *component_manager_, std::move(entity_ids)
+                );
+        std::vector<ProcessingUnit> partitioned_procs = partition_processing_segment<GrouperType, BucketizerType>(
+                proc, ColumnName(grouping_column_), processing_config_.dynamic_schema_
+        );
+        std::vector<EntityId> output;
+        for (auto&& partitioned_proc : partitioned_procs) {
+            std::vector<EntityId> proc_entity_ids = push_entities(*component_manager_, std::move(partitioned_proc));
+            output.insert(output.end(), proc_entity_ids.begin(), proc_entity_ids.end());
+        }
         return output;
     }
 
-    [[nodiscard]] std::shared_ptr<ExecutionContext> execution_context() const { return execution_context_; }
+    [[nodiscard]] const ClauseInfo& clause_info() const { return clause_info_; }
 
-    [[nodiscard]] bool requires_repartition() const { return true; }
+    void set_processing_config(const ProcessingConfig& processing_config) { processing_config_ = processing_config; }
 
-    [[nodiscard]] std::optional<std::vector<Composite<ProcessingSegment>>>
-    repartition([[maybe_unused]] std::vector<Composite<ProcessingSegment>> &&c) const {
-        auto comps = std::move(c);
-        std::unordered_map<size_t, Composite<ProcessingSegment>> partition_map;
-
-        for (auto &comp : comps) {
-            comp.broadcast([&partition_map](auto &proc) {
-                auto bucket_id = proc.get_bucket();
-
-                if (partition_map.find(bucket_id) == partition_map.end()) {
-                    partition_map[bucket_id] = Composite<ProcessingSegment>(std::move(proc));
-                } else {
-                    partition_map[bucket_id].push_back(std::move(proc));
-                }
-            });
-        }
-
-        std::vector<Composite<ProcessingSegment>> ret;
-        for (auto &[key, value] : partition_map) {
-            ret.push_back(std::move(value));
-        }
-
-        return ret;
+    void set_component_manager(std::shared_ptr<ComponentManager> component_manager) {
+        component_manager_ = component_manager;
     }
+
+    FrameSchema modify_schema(FrameSchema&& schema) const {
+        check_column_presence(schema, clause_info_.input_columns_, "GroupBy");
+        return schema;
+    }
+
+    FrameSchema join_schemas(std::vector<FrameSchema>&&) const {
+        util::raise_rte("GroupByClause::join_schemas should never be called");
+    }
+
+    [[nodiscard]] std::string to_string() const { return fmt::format("GROUPBY Column[\"{}\"]", grouping_column_); }
 };
 
-inline StreamDescriptor empty_descriptor() {
-    return StreamDescriptor{StreamId{"merged"}, IndexDescriptor{0, IndexDescriptor::ROWCOUNT}, {}};
-}
-
 struct AggregationClause {
-    std::shared_ptr<ExecutionContext> execution_context_;
-    std::vector<AggregationFactory> aggregation_operators_;
-    std::shared_ptr<std::once_flag> reset_descriptor_ = std::make_shared<std::once_flag>();
-    std::shared_ptr<std::once_flag> set_name_index_ = std::make_shared<std::once_flag>();
+    ClauseInfo clause_info_;
+    std::shared_ptr<ComponentManager> component_manager_;
+    ProcessingConfig processing_config_;
+    std::string grouping_column_;
+    std::vector<GroupingAggregator> aggregators_;
+    std::string str_;
+
     AggregationClause() = delete;
 
     ARCTICDB_MOVE_COPY_DEFAULT(AggregationClause)
 
-    AggregationClause(std::shared_ptr<ExecutionContext> execution_context,
-                               std::vector<AggregationFactory> &&aggregation_operators) :
-            execution_context_(std::move(execution_context)),
-            aggregation_operators_(std::forward<std::vector<AggregationFactory>>(aggregation_operators)) {
+    AggregationClause(const std::string& grouping_column, const std::vector<NamedAggregator>& aggregations);
+
+    [[noreturn]] std::vector<std::vector<size_t>> structure_for_processing(std::vector<RangesAndKey>&) {
+        internal::raise<ErrorCode::E_ASSERTION_FAILURE>("AggregationClause should never be first in the pipeline");
     }
 
-    [[nodiscard]] Composite<ProcessingSegment>
-    process(std::shared_ptr<Store> store, Composite<ProcessingSegment> &&p) const;
+    [[nodiscard]] std::vector<std::vector<EntityId>> structure_for_processing(
+            std::vector<std::vector<EntityId>>&& entity_ids_vec
+    );
 
-    [[nodiscard]] std::shared_ptr<ExecutionContext> execution_context() const { return execution_context_; }
+    [[nodiscard]] std::vector<EntityId> process(std::vector<EntityId>&& entity_ids) const;
 
-    [[nodiscard]] bool requires_repartition() const { return false; }
+    [[nodiscard]] const ClauseInfo& clause_info() const { return clause_info_; }
 
-    [[nodiscard]] std::optional<std::vector<Composite<ProcessingSegment>>>
-    repartition([[maybe_unused]] std::vector<Composite<ProcessingSegment>> &&comps) const { return std::nullopt; }
+    void set_processing_config(const ProcessingConfig& processing_config) { processing_config_ = processing_config; }
+
+    void set_component_manager(std::shared_ptr<ComponentManager> component_manager) {
+        component_manager_ = component_manager;
+    }
+
+    FrameSchema modify_schema(FrameSchema&& schema) const;
+
+    FrameSchema join_schemas(std::vector<FrameSchema>&&) const {
+        util::raise_rte("AggregationClause::join_schemas should never be called");
+    }
+
+    [[nodiscard]] std::string to_string() const;
 };
 
-struct PassthroughClause {
-    [[nodiscard]] Composite<ProcessingSegment>
-    process([[maybe_unused]] const std::shared_ptr<Store> &store, Composite<ProcessingSegment> &&p) const {
-        auto procs = std::move(p);
-        return procs;
+struct RemoveColumnPartitioningClause {
+    ClauseInfo clause_info_;
+    std::shared_ptr<ComponentManager> component_manager_;
+    mutable bool warning_shown = false; // folly::Poly can't deal with atomic_bool
+    size_t incompletes_after_;
+
+    RemoveColumnPartitioningClause(size_t incompletes_after = 0) : incompletes_after_(incompletes_after) {
+        clause_info_.can_combine_with_column_selection_ = false;
+    }
+    ARCTICDB_MOVE_COPY_DEFAULT(RemoveColumnPartitioningClause)
+
+    [[nodiscard]] std::vector<std::vector<size_t>> structure_for_processing(std::vector<RangesAndKey>& ranges_and_keys
+    ) {
+        ranges_and_keys.erase(ranges_and_keys.begin(), ranges_and_keys.begin() + incompletes_after_);
+        return structure_by_row_slice(ranges_and_keys);
     }
 
-    [[nodiscard]] std::shared_ptr<ExecutionContext> execution_context() const { return nullptr; }
+    [[nodiscard]] std::vector<std::vector<EntityId>> structure_for_processing(
+            std::vector<std::vector<EntityId>>&& entity_ids_vec
+    ) {
+        return structure_by_row_slice(*component_manager_, std::move(entity_ids_vec));
+    }
 
-    [[nodiscard]] std::optional<std::vector<Composite<ProcessingSegment>>>
-    repartition([[maybe_unused]] std::vector<Composite<ProcessingSegment>> &&comps) const { return std::nullopt; }
+    [[nodiscard]] std::vector<EntityId> process(std::vector<EntityId>&& entity_ids) const;
 
-    [[nodiscard]] bool requires_repartition() const { return false; }
+    [[nodiscard]] const ClauseInfo& clause_info() const { return clause_info_; }
 
+    void set_processing_config(ARCTICDB_UNUSED const ProcessingConfig& processing_config) {}
+
+    void set_component_manager(std::shared_ptr<ComponentManager> component_manager) {
+        component_manager_ = component_manager;
+    }
+
+    FrameSchema modify_schema(FrameSchema&& schema) const { return schema; }
+
+    FrameSchema join_schemas(std::vector<FrameSchema>&&) const {
+        util::raise_rte("RemoveColumnPartitioningClause::join_schemas should never be called");
+    }
 };
 
-struct SliceAndKeyWrapper {
-    pipelines::SliceAndKey seg_;
-    std::shared_ptr<Store> store_;
-    SegmentInMemory::iterator it_;
-    const StreamId id_;
+struct SplitClause {
+    ClauseInfo clause_info_;
+    std::shared_ptr<ComponentManager> component_manager_;
+    const size_t rows_;
 
-    explicit SliceAndKeyWrapper(pipelines::SliceAndKey &&seg, std::shared_ptr<Store> store) :
-            seg_(std::move(seg)),
-            store_(std::move(store)),
-            it_(seg_.segment(store_).begin()),
-            id_(seg_.segment(store_).descriptor().id()) {
+    explicit SplitClause(size_t rows) : rows_(rows) {}
+
+    [[nodiscard]] std::vector<std::vector<size_t>> structure_for_processing(std::vector<RangesAndKey>& ranges_and_keys
+    ) {
+        return structure_by_row_slice(ranges_and_keys);
     }
 
-    bool advance() {
-        return ++it_ != seg_.segment(store_).end();
+    [[nodiscard]] std::vector<std::vector<EntityId>> structure_for_processing(
+            std::vector<std::vector<EntityId>>&& entity_ids_vec
+    ) {
+        return structure_by_row_slice(*component_manager_, std::move(entity_ids_vec));
     }
 
-    SegmentInMemory::Row &row() {
-        return *it_;
+    [[nodiscard]] std::vector<EntityId> process(std::vector<EntityId>&& entity_ids) const;
+
+    [[nodiscard]] const ClauseInfo& clause_info() const { return clause_info_; }
+
+    void set_processing_config(ARCTICDB_UNUSED const ProcessingConfig& processing_config) {}
+
+    void set_component_manager(std::shared_ptr<ComponentManager> component_manager) {
+        component_manager_ = component_manager;
     }
 
-    const StreamId &id() const {
-        return id_;
+    FrameSchema modify_schema(FrameSchema&& schema) const { return schema; }
+
+    FrameSchema join_schemas(std::vector<FrameSchema>&&) const {
+        util::raise_rte("SplitClause::join_schemas should never be called");
+    }
+};
+
+struct SortClause {
+    ClauseInfo clause_info_;
+    std::shared_ptr<ComponentManager> component_manager_;
+    const std::string column_;
+    size_t incompletes_after_;
+
+    explicit SortClause(std::string column, size_t incompletes_after) :
+        column_(std::move(column)),
+        incompletes_after_(incompletes_after) {}
+
+    [[nodiscard]] std::vector<std::vector<size_t>> structure_for_processing(std::vector<RangesAndKey>& ranges_and_keys
+    ) {
+        ranges_and_keys.erase(ranges_and_keys.begin(), ranges_and_keys.begin() + incompletes_after_);
+        return structure_by_row_slice(ranges_and_keys);
+    }
+
+    [[nodiscard]] std::vector<std::vector<EntityId>> structure_for_processing(
+            std::vector<std::vector<EntityId>>&& entity_ids_vec
+    ) {
+        return structure_by_row_slice(*component_manager_, std::move(entity_ids_vec));
+    }
+
+    [[nodiscard]] std::vector<EntityId> process(std::vector<EntityId>&& entity_ids) const;
+
+    [[nodiscard]] const ClauseInfo& clause_info() const { return clause_info_; }
+
+    void set_processing_config(ARCTICDB_UNUSED const ProcessingConfig& processing_config) {}
+
+    void set_component_manager(std::shared_ptr<ComponentManager> component_manager) {
+        component_manager_ = component_manager;
+    }
+
+    FrameSchema modify_schema(FrameSchema&& schema) const { return schema; }
+
+    FrameSchema join_schemas(std::vector<FrameSchema>&&) const {
+        util::raise_rte("SortClause::join_schemas should never be called");
     }
 };
 
 struct MergeClause {
+    ClauseInfo clause_info_;
+    std::shared_ptr<ComponentManager> component_manager_;
     stream::Index index_;
     stream::VariantColumnPolicy density_policy_;
     StreamId stream_id_;
-    bool add_symbol_column_ = false;
     StreamId target_id_;
-    const std::shared_ptr<ExecutionContext> execution_context_;
+    StreamDescriptor stream_descriptor_;
+    bool add_symbol_column_ = false;
+    bool dynamic_schema_;
 
     MergeClause(
-            stream::Index index,
-            const stream::VariantColumnPolicy &density_policy,
-            const StreamId& stream_id,
-            std::shared_ptr<ExecutionContext> execution_context ) :
-            index_(std::move(index)),
-            density_policy_(density_policy),
-            stream_id_(stream_id),
-            execution_context_(std::move(execution_context)) {
+            stream::Index index, const stream::VariantColumnPolicy& density_policy, const StreamId& stream_id,
+            const StreamDescriptor& stream_descriptor, bool dynamic_schema
+    );
+
+    [[noreturn]] std::vector<std::vector<size_t>> structure_for_processing(std::vector<RangesAndKey>&) {
+        internal::raise<ErrorCode::E_ASSERTION_FAILURE>("MergeClause should never be first in the pipeline");
     }
 
-    [[nodiscard]] Composite<ProcessingSegment>
-    process(std::shared_ptr<Store> store, Composite<ProcessingSegment> &&p) const;
+    [[nodiscard]] std::vector<std::vector<EntityId>> structure_for_processing(
+            std::vector<std::vector<EntityId>>&& entity_ids_vec
+    );
 
-    [[nodiscard]] std::shared_ptr<ExecutionContext> execution_context() const { return nullptr; }
+    [[nodiscard]] std::vector<EntityId> process(std::vector<EntityId>&& entity_ids) const;
 
-    [[nodiscard]] std::optional<std::vector<Composite<ProcessingSegment>>>
+    [[nodiscard]] const ClauseInfo& clause_info() const;
 
-    repartition([[maybe_unused]] std::vector<Composite<ProcessingSegment>> &&comps) const {
-        return single_partition(std::move(comps));
+    void set_processing_config(const ProcessingConfig& processing_config);
+
+    void set_component_manager(std::shared_ptr<ComponentManager> component_manager);
+
+    FrameSchema modify_schema(FrameSchema&& schema) const;
+
+    FrameSchema join_schemas(std::vector<FrameSchema>&&) const {
+        util::raise_rte("MergeClause::join_schemas should never be called");
     }
-
-    [[nodiscard]] bool requires_repartition() const { return true; }
 };
 
-struct SplitClause {
-    const size_t rows_;
+struct ColumnStatsGenerationClause {
+    ClauseInfo clause_info_;
+    std::shared_ptr<ComponentManager> component_manager_;
+    ProcessingConfig processing_config_;
+    std::shared_ptr<std::vector<ColumnStatsAggregator>> column_stats_aggregators_;
 
-    explicit SplitClause(size_t rows) :
-            rows_(rows) {
+    explicit ColumnStatsGenerationClause(
+            std::unordered_set<std::string>&& input_columns,
+            std::shared_ptr<std::vector<ColumnStatsAggregator>> column_stats_aggregators
+    ) :
+        column_stats_aggregators_(std::move(column_stats_aggregators)) {
+        clause_info_.input_columns_ = std::move(input_columns);
+        clause_info_.can_combine_with_column_selection_ = false;
     }
 
-    [[nodiscard]] Composite<ProcessingSegment>
-    process(std::shared_ptr<Store> store, Composite<ProcessingSegment> &&procs) const {
-        using namespace arcticdb::pipelines;
+    ARCTICDB_MOVE_COPY_DEFAULT(ColumnStatsGenerationClause)
 
-        auto proc_composite = std::move(procs);
-        Composite<ProcessingSegment> ret;
-        proc_composite.broadcast([&store, rows = rows_, &ret](auto &&p) {
-            auto proc = std::forward<decltype(p)>(p);
-            auto slice_and_keys = proc.data();
-            for (auto &slice_and_key: slice_and_keys) {
-                auto split_segs = slice_and_key.segment(store).split(rows);
-                const ColRange col_range{slice_and_key.slice().col_range};
-                size_t start_row = slice_and_key.slice().row_range.start();
-                size_t end_row = 0;
-                for (auto &item : split_segs) {
-                    end_row = start_row + item.row_count();
-                    const RowRange row_range{start_row, end_row};
-                    ret.push_back(ProcessingSegment{std::move(item), FrameSlice{col_range, row_range}});
-                    start_row = end_row;
-                }
-            }
-        });
-        return ret;
+    [[nodiscard]] std::vector<std::vector<size_t>> structure_for_processing(std::vector<RangesAndKey>& ranges_and_keys
+    ) {
+        return structure_by_row_slice(ranges_and_keys);
     }
 
-    [[nodiscard]] std::shared_ptr<ExecutionContext> execution_context() const { return nullptr; }
+    [[nodiscard]] std::vector<std::vector<EntityId>> structure_for_processing(
+            std::vector<std::vector<EntityId>>&& entity_ids_vec
+    ) {
+        return structure_by_row_slice(*component_manager_, std::move(entity_ids_vec));
+    }
 
-    [[nodiscard]] std::optional<std::vector<Composite<ProcessingSegment>>>
-    repartition([[maybe_unused]] std::vector<Composite<ProcessingSegment>> &&comps) const { return std::nullopt; }
+    [[nodiscard]] std::vector<EntityId> process(std::vector<EntityId>&& entity_ids) const;
 
-    [[nodiscard]] bool requires_repartition() const { return false; }
+    [[nodiscard]] const ClauseInfo& clause_info() const { return clause_info_; }
+
+    void set_processing_config(const ProcessingConfig& processing_config) { processing_config_ = processing_config; }
+
+    void set_component_manager(std::shared_ptr<ComponentManager> component_manager) {
+        component_manager_ = component_manager;
+    }
+
+    FrameSchema modify_schema(ARCTICDB_UNUSED FrameSchema&& schema) const {
+        // This clause is not used at the moment. Returning an empty FrameSchema so that unit tests can succeed.
+        return FrameSchema{};
+    }
+
+    FrameSchema join_schemas(std::vector<FrameSchema>&&) const {
+        util::raise_rte("ColumnStatsGenerationClause::join_schemas should never be called");
+    }
 };
 
-struct SortClause {
-    const std::string column_;
+// Used by head and tail to discard rows not requested by the user
+struct RowRangeClause {
+    enum class RowRangeType : uint8_t { HEAD, TAIL, RANGE };
 
-    explicit SortClause(std::string column) :
-            column_(std::move(column)) {
+    ClauseInfo clause_info_;
+    std::shared_ptr<ComponentManager> component_manager_;
+    RowRangeType row_range_type_;
+    // As passed into head or tail
+    int64_t n_{0};
+
+    // User provided values, which are used to calculate start and end.
+    // Both can be provided with negative values to wrap indices.
+    int64_t user_provided_start_{0};
+    int64_t user_provided_end_{0};
+
+    // Row range to keep. Zero-indexed, inclusive of start, exclusive of end.
+    // If the RowRangeType is `HEAD` or `TAIL`, this is calculated from `n` and
+    // the total rows as passed in by `set_processing_config`.
+    // If the RowRangeType is `RANGE`, then start and end are set using the
+    // user-provided values as passed in by `set_processing_config`.
+    uint64_t start_{0};
+    uint64_t end_{0};
+
+    explicit RowRangeClause(RowRangeType row_range_type, int64_t n) : row_range_type_(row_range_type), n_(n) {
+        clause_info_.input_structure_ = ProcessingStructure::ALL;
     }
 
-    [[nodiscard]] Composite<ProcessingSegment>
-    process(std::shared_ptr<Store> store, Composite<ProcessingSegment> &&p) const {
-        auto procs = std::move(p);
-        procs.broadcast([&store, &column = column_](auto &proc) {
-            auto slice_and_keys = proc.data();
-            for (auto &slice_and_key: slice_and_keys) {
-                slice_and_key.segment(store).sort(column);
-            }
-        });
-        return procs;
-    }
-
-    [[nodiscard]] std::shared_ptr<ExecutionContext> execution_context() const { return nullptr; }
-
-    [[nodiscard]] std::optional<std::vector<Composite<ProcessingSegment>>>
-    repartition([[maybe_unused]] std::vector<Composite<ProcessingSegment>> &&comps) const { return std::nullopt; }
-
-    [[nodiscard]] bool requires_repartition() const { return false; }
-};
-
-struct ProjectClause {
-    //TODO can't use root node name all the time, do something like this
-    //const std::shared_ptr<std::map<std::string, std::string>> projections_;
-    std::string column_name_;
-    const std::shared_ptr<ExecutionContext> execution_context_;
-    std::shared_ptr<std::once_flag> add_column_ = std::make_shared<std::once_flag>();
-
-    //TODO support multiple projections
-    //explicit ProjectClause(std::shared_ptr<std::map<std::string, std::string>> projections) :
-    explicit ProjectClause(const std::string& column_name, std::shared_ptr<ExecutionContext> execution_context) :
-        column_name_(column_name),
-        execution_context_(std::move(execution_context)) {
-    }
-
-    [[nodiscard]] Composite<ProcessingSegment>
-    process(std::shared_ptr<Store> store, Composite<ProcessingSegment> &&p) const;
-
-    [[nodiscard]] std::shared_ptr<ExecutionContext> execution_context() const { return execution_context_; }
-
-    [[nodiscard]] std::optional<std::vector<Composite<ProcessingSegment>>>
-    repartition([[maybe_unused]] std::vector<Composite<ProcessingSegment>> &&comps) const { return std::nullopt; }
-
-    [[nodiscard]] bool requires_repartition() const { return false; }
-};
-
-class ClauseBuilder {
-private:
-    std::vector<Clause> clauses_;
-    std::shared_ptr<ExecutionContext> execution_context_;
-    std::vector<AggregationFactory> operators_;
-
-public:
-    void add_ProjectClause(const std::string& column_name, const std::shared_ptr<ExecutionContext>& ec) {
-        clauses_.emplace_back(ProjectClause(column_name, ec));
-    }
-
-    void add_FilterClause(const std::shared_ptr<ExecutionContext>& ec) {
-        clauses_.emplace_back(FilterClause(ec));
-    }
-
-    void prepare_AggregationClause(const std::shared_ptr<ExecutionContext>& ec) {
-        execution_context_ = ec;
-        if (!operators_.empty()) {
-            util::raise_rte("Prior aggregation clause not finalised before adding new aggregation clause!");
+    explicit RowRangeClause(std::optional<int64_t> start, std::optional<int64_t> end) {
+        // start and end both absent is a no-op, the Python layer just skips the clause in this case
+        util::check(start || end, "Expect at least one of start and end to be present");
+        if (start && end) {
+            row_range_type_ = RowRangeType::RANGE;
+            user_provided_start_ = *start;
+            user_provided_end_ = *end;
+        } else if (start) {
+            // start=0 and end absent is a no-op, the Python layer just skips the clause in this case
+            util::check(start != 0, "Did not expect end=nullopt and start==0");
+            row_range_type_ = RowRangeType::TAIL;
+            n_ = -1 * start.value();
+        } else if (end) {
+            row_range_type_ = RowRangeType::HEAD;
+            n_ = end.value();
         }
-
-        operators_ = std::vector<AggregationFactory>{};
+        clause_info_.input_structure_ = ProcessingStructure::ALL;
     }
 
-    void add_SumAggregationOperator(ColumnName &&input, ColumnName &&output) {
-        operators_.emplace_back(Sum{std::move(input), std::move(output)});
+    RowRangeClause() = delete;
+
+    ARCTICDB_MOVE_COPY_DEFAULT(RowRangeClause)
+
+    [[nodiscard]] std::vector<std::vector<size_t>> structure_for_processing(std::vector<RangesAndKey>& ranges_and_keys);
+
+    [[nodiscard]] std::vector<std::vector<EntityId>> structure_for_processing(
+            std::vector<std::vector<EntityId>>&& entity_ids_vec
+    );
+
+    [[nodiscard]] std::vector<EntityId> process(std::vector<EntityId>&& entity_ids) const;
+
+    [[nodiscard]] const ClauseInfo& clause_info() const { return clause_info_; }
+
+    void set_processing_config(const ProcessingConfig& processing_config);
+
+    void set_component_manager(std::shared_ptr<ComponentManager> component_manager) {
+        component_manager_ = component_manager;
     }
 
-    void add_MeanAggregationOperator(ColumnName &&input, ColumnName &&output) {
-        operators_.emplace_back(Mean{std::move(input), std::move(output)});
+    FrameSchema modify_schema(FrameSchema&& schema) const { return schema; }
+
+    FrameSchema join_schemas(std::vector<FrameSchema>&&) const {
+        util::raise_rte("RowRangeClause::join_schemas should never be called");
     }
 
-    void add_MaxAggregationOperator(ColumnName &&input, ColumnName &&output) {
-        operators_.emplace_back(MaxOrMin{std::move(input), std::move(output), Extremum::max});
-    }
+    [[nodiscard]] std::string to_string() const;
 
-    void add_MinAggregationOperator(ColumnName &&input, ColumnName &&output) {
-        operators_.emplace_back(MaxOrMin{std::move(input), std::move(output), Extremum::min});
-    }
-
-    void finalize_AggregationClause() {
-        // TODO: Complete hack. Two clauses shouldn't share an EC.
-        clauses_.emplace_back(
-                 PartitionClause<arcticdb::grouping::HashingGroupers, arcticdb::grouping::ModuloBucketizer>{execution_context_});
-        clauses_.emplace_back(AggregationClause{execution_context_, std::move(operators_)});
-        execution_context_.reset();
-    }
-
-    [[nodiscard]] std::vector<Clause> get_clauses() const {
-        return clauses_;
-    }
+    void calculate_start_and_end(size_t total_rows);
 };
 
-struct RemoveColumnPartitioningClause {
-    std::shared_ptr<ExecutionContext> execution_context_;
+struct DateRangeClause {
 
-    RemoveColumnPartitioningClause(
-            std::shared_ptr<ExecutionContext> execution_context ) :
-            execution_context_(std::move(execution_context)) {
+    ClauseInfo clause_info_;
+    std::shared_ptr<ComponentManager> component_manager_;
+    ProcessingConfig processing_config_;
+    // Time range to keep, inclusive of start and end
+    timestamp start_;
+    timestamp end_;
+
+    explicit DateRangeClause(timestamp start, timestamp end) : start_(start), end_(end) {}
+
+    DateRangeClause() = delete;
+
+    ARCTICDB_MOVE_COPY_DEFAULT(DateRangeClause)
+
+    [[nodiscard]] std::vector<std::vector<size_t>> structure_for_processing(std::vector<RangesAndKey>& ranges_and_keys);
+
+    [[nodiscard]] std::vector<std::vector<EntityId>> structure_for_processing(
+            std::vector<std::vector<EntityId>>&& entity_ids_vec
+    ) {
+        return structure_by_row_slice(*component_manager_, std::move(entity_ids_vec));
     }
-    [[nodiscard]] Composite<ProcessingSegment>
-    process(std::shared_ptr<Store> store, Composite<ProcessingSegment> &&p) const;
 
-    [[nodiscard]] std::shared_ptr<ExecutionContext> execution_context() const { return nullptr; }
+    [[nodiscard]] std::vector<EntityId> process(std::vector<EntityId>&& entity_ids) const;
 
-    mutable bool warning_shown = false; // folly::Poly can't deal with atomic_bool
-    [[nodiscard]] bool requires_repartition() const { return false; }
+    [[nodiscard]] const ClauseInfo& clause_info() const { return clause_info_; }
 
-    [[nodiscard]] std::optional<std::vector<Composite<ProcessingSegment>>>
-    repartition([[maybe_unused]] std::vector<Composite<ProcessingSegment>> &&) const { return std::nullopt; }
+    void set_processing_config(const ProcessingConfig& processing_config);
+
+    void set_component_manager(std::shared_ptr<ComponentManager> component_manager) {
+        component_manager_ = component_manager;
+    }
+
+    FrameSchema modify_schema(FrameSchema&& schema) const;
+
+    FrameSchema join_schemas(std::vector<FrameSchema>&&) const {
+        util::raise_rte("DateRangeClause::join_schemas should never be called");
+    }
+
+    [[nodiscard]] timestamp start() const { return start_; }
+
+    [[nodiscard]] timestamp end() const { return end_; }
+
+    [[nodiscard]] std::string to_string() const;
 };
 
-}//namespace arcticdb
+struct ConcatClause {
+    ClauseInfo clause_info_;
+    std::shared_ptr<ComponentManager> component_manager_;
+    JoinType join_type_;
+
+    explicit ConcatClause(JoinType join_type);
+
+    ARCTICDB_MOVE_COPY_DEFAULT(ConcatClause)
+
+    [[nodiscard]] std::vector<std::vector<size_t>> structure_for_processing(std::vector<RangesAndKey>&) {
+        internal::raise<ErrorCode::E_ASSERTION_FAILURE>("ConcatClause should never be first in the pipeline");
+    }
+
+    [[nodiscard]] std::vector<std::vector<EntityId>> structure_for_processing(
+            std::vector<std::vector<EntityId>>&& entity_ids_vec
+    );
+
+    [[nodiscard]] std::vector<EntityId> process(std::vector<EntityId>&& entity_ids) const;
+
+    [[nodiscard]] const ClauseInfo& clause_info() const { return clause_info_; }
+
+    void set_processing_config(const ProcessingConfig&) {}
+
+    void set_component_manager(std::shared_ptr<ComponentManager> component_manager) {
+        component_manager_ = component_manager;
+    }
+
+    FrameSchema modify_schema(FrameSchema&& schema) const { return schema; }
+
+    FrameSchema join_schemas(std::vector<FrameSchema>&& input_schemas) const;
+
+    [[nodiscard]] std::string to_string() const;
+};
+
+struct WriteClause {
+    ClauseInfo clause_info_;
+    std::shared_ptr<ComponentManager> component_manager_;
+    IndexPartialKey index_partial_key_;
+    std::shared_ptr<DeDupMap> dedup_map_;
+    std::shared_ptr<Store> store_;
+    bool encode_;
+
+    WriteClause(
+            const IndexPartialKey& index_partial_key, std::shared_ptr<DeDupMap> dedup_map, std::shared_ptr<Store> store,
+            ProcessingStructure input_processing_structure, const bool encode
+    );
+    ARCTICDB_MOVE_COPY_DEFAULT(WriteClause)
+
+    [[nodiscard]] std::vector<std::vector<size_t>> structure_for_processing(std::vector<RangesAndKey>&);
+
+    [[nodiscard]] std::vector<std::vector<EntityId>> structure_for_processing(
+            std::vector<std::vector<EntityId>>&& entity_ids_vec
+    );
+
+    [[nodiscard]] std::vector<EntityId> process(std::vector<EntityId>&& entity_ids) const;
+
+    [[nodiscard]] const ClauseInfo& clause_info() const;
+
+    void set_processing_config(const ProcessingConfig&);
+
+    void set_component_manager(std::shared_ptr<ComponentManager> component_manager);
+
+    FrameSchema modify_schema(FrameSchema&& schema) const;
+
+    FrameSchema join_schemas(std::vector<FrameSchema>&&) const;
+
+    [[nodiscard]] std::string to_string() const;
+
+  private:
+    stream::PartialKey create_partial_key(const SegmentInMemory& segment, const RowRange& row_range) const;
+    void process_uncompressed(const std::vector<EntityId>& entity_ids) const;
+    void process_compressed(const std::vector<EntityId>& entity_ids) const;
+};
+
+/// Whether value, one of the representations merge-update uses for a column of type TDT, denotes a missing entry.
+/// TDT is always the type of the column itself. value can be the raw type stored in the column or the MatchKeyType
+/// match key.
+template<util::scalar_type_descriptor_tag TDT>
+constexpr bool is_na(const typename TDT::RawType value) {
+    if constexpr (is_floating_point_type(TDT::data_type())) {
+        return std::isnan(value);
+    } else if constexpr (is_time_type(TDT::data_type())) {
+        return value == NaT;
+    } else if constexpr (is_sequence_type(TDT::data_type())) {
+        return !is_a_string(value);
+    } else {
+        return false;
+    }
+}
+
+struct CompactDataClause {
+    /*
+     * The algorithm chosen identifies collections of row slices that can be combined and/or split such that the
+     * resulting segments on disk all have rows_per_segment rows to within a tolerance of 33%. An algorithm that only
+     * combines segments was considered as it would be simpler to both reason about and implement. However, there will
+     * always be pathological cases of updating single row dataframes between existing segments that could make some
+     * row slices grow in an unbounded manner. A dynamic programming model was also considered, which would find an
+     * optimal distribution of rows in each slice for a given input distribution. However, this was rejected on the
+     * grounds that small changes to the input distribution could cause large changes to the optimal output
+     * distribution, resulting in all of the data being resliced after a small append, for instance.
+     */
+    ClauseInfo clause_info_;
+    std::shared_ptr<ComponentManager> component_manager_;
+    uint64_t rows_per_segment_;
+    std::shared_ptr<InputFrame> frame_;
+    uint64_t min_rows_per_segment_;
+    uint64_t max_rows_per_segment_;
+    bool dynamic_schema_;
+
+    CompactDataClause(uint64_t rows_per_segment, std::shared_ptr<InputFrame> frame = std::shared_ptr<InputFrame>());
+    ARCTICDB_MOVE_COPY_DEFAULT(CompactDataClause)
+
+    [[nodiscard]] std::vector<std::vector<size_t>> structure_for_processing(std::vector<RangesAndKey>& ranges_and_keys);
+
+    [[nodiscard]] std::vector<std::vector<EntityId>> structure_for_processing(
+            std::vector<std::vector<EntityId>>&& entity_ids_vec
+    );
+
+    [[nodiscard]] std::vector<EntityId> process(std::vector<EntityId>&& entity_ids) const;
+
+    [[nodiscard]] const ClauseInfo& clause_info() const;
+
+    void set_processing_config(const ProcessingConfig& processing_config);
+
+    void set_component_manager(std::shared_ptr<ComponentManager> component_manager);
+
+    FrameSchema modify_schema(FrameSchema&& schema) const;
+
+    FrameSchema join_schemas(std::vector<FrameSchema>&&) const;
+
+    [[nodiscard]] std::string to_string() const;
+
+    [[nodiscard]] bool row_ranges_all_acceptable_lengths(const std::set<RowRange>& row_ranges) const;
+
+    [[nodiscard]] std::set<RowRange> structure_row_ranges(const std::set<RowRange>& row_ranges) const;
+
+  private:
+    void add_segment_from_frame(
+            const ProcessingUnit& proc, size_t col_range_start, std::vector<SegmentInMemory>& segments
+    ) const;
+};
+
+struct RenameColumnsClause {
+    ClauseInfo clause_info_;
+    std::shared_ptr<ComponentManager> component_manager_;
+    ankerl::unordered_dense::map<std::string, std::string, util::TransparentStringHash, std::equal_to<>>
+            column_renames_;
+
+    RenameColumnsClause(const ankerl::unordered_dense::map<
+                        std::string, std::string, util::TransparentStringHash, std::equal_to<>>& column_renames);
+    ARCTICDB_MOVE_COPY_DEFAULT(RenameColumnsClause)
+
+    [[nodiscard]] std::vector<std::vector<size_t>> structure_for_processing(std::vector<RangesAndKey>& ranges_and_keys);
+
+    [[nodiscard]] std::vector<std::vector<EntityId>> structure_for_processing(
+            std::vector<std::vector<EntityId>>&& entity_ids_vec
+    );
+
+    [[nodiscard]] std::vector<EntityId> process(std::vector<EntityId>&& entity_ids) const;
+
+    [[nodiscard]] const ClauseInfo& clause_info() const;
+
+    void set_processing_config(const ProcessingConfig& processing_config);
+
+    void set_component_manager(std::shared_ptr<ComponentManager> component_manager);
+
+    FrameSchema modify_schema(FrameSchema&& schema) const;
+
+    FrameSchema join_schemas(std::vector<FrameSchema>&&) const;
+
+    [[nodiscard]] std::string to_string() const;
+
+  private:
+};
+} // namespace arcticdb

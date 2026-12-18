@@ -1,23 +1,19 @@
 """
-Copyright 2023 Man Group Operations Limited
+Copyright 2026 Man Group Operations Limited
 
 Use of this software is governed by the Business Source License 1.1 included in the file licenses/BSL.txt.
 
 As of the Change Date specified in that file, in accordance with the Business Source License, use of this software will be governed by the Apache License, version 2.0.
 """
-from arcticdb.util.test import (
-    assert_frame_equal,
-    sample_dataframe,
-    test_wide_dataframe,
-    test_int_col_dataframe,
-    test_pickle,
-    random_integers,
-)
+
+import string
+from arcticdb.util.test import assert_frame_equal, sample_dataframe, get_wide_dataframe, get_pickle, random_integers
 
 import pandas as pd
 import random
 import numpy as np
 from datetime import datetime
+from arcticdb import log
 
 LARGE_DF_SIZE = 100000
 SLEEP = 1
@@ -26,30 +22,37 @@ MAX_MEM_USAGE = 1000000
 
 # These tasks without asserts are designed to be used to check syncing, where the check will be inter-lib
 def write_small_df(lib, symbol):
-    lib.write(symbol, sample_dataframe(size=3, seed=None))
+    return lib.write(symbol, sample_dataframe(size=3, seed=None))
 
 
 def write_small_df_and_prune_previous(lib, symbol):
-    lib.write(symbol, sample_dataframe(size=3, seed=None), prune_previous=True)
+    return lib.write(symbol, sample_dataframe(size=3, seed=None), prune_previous_version=True)
 
 
 def append_small_df(lib, symbol):
-    lib.append(symbol, sample_dataframe(size=3, seed=None), write_if_missing=True)
+    return lib.append(symbol, sample_dataframe(size=3, seed=None), write_if_missing=True)
 
 
 def append_small_df_and_prune_previous(lib, symbol):
-    lib.append(symbol, sample_dataframe(size=3, seed=None), write_if_missing=True, prune_previous=True)
+    return lib.append(symbol, sample_dataframe(size=3, seed=None), write_if_missing=True, prune_previous_version=True)
 
 
-def delete_symbol(lib, _):
+def delete_symbol(lib, symbol=None):
+    if symbol is not None:
+        lib.delete(symbol)
+        return f"Deleted symbol {symbol}"
+
     symbols = lib.list_symbols()
     if len(symbols) > 0:
         symbol = random.choice(symbols)
         lib.delete(symbol)
+        return f"Deleted symbol {symbol}"
+
+    return "No symbols to delete"
 
 
-def delete_specific_version(lib, _):
-    versions = lib.list_versions()
+def delete_specific_version(lib, symbol=None):
+    versions = lib.list_versions(symbol)
     # Generate a dict from symbols to lists of undeleted versions
     undeleted_versions = dict()
     for version_info in versions:
@@ -60,13 +63,28 @@ def delete_specific_version(lib, _):
             undeleted_versions[sym] = version_list
     if len(undeleted_versions) > 0:
         symbol = random.choice(list(undeleted_versions.keys()))
-        version = random.choice(undeleted_versions[symbol])
-        lib.delete_version(symbol, version)
+        # delete N versions
+        versions = undeleted_versions[symbol]
+        version_to_delete = random.sample(versions, random.randint(1, len(versions)))
+        try:
+            lib.delete_versions(symbol, version_to_delete)
+            return f"Deleted versions {version_to_delete} of symbol {symbol}"
+        except Exception as e:
+            log.storage.error(
+                "Deleting versions {} of symbol {} failed due to: {}".format(version_to_delete, symbol, e)
+            )
+            raise e
+
+    return "No versions to delete"
 
 
 def snapshot_new_name(lib, _):
+    if len(lib.list_symbols()) == 0:
+        return "No symbols to snapshot"
     snapshot_name = "snapshot-{}".format(datetime.utcnow().isoformat())
     lib.snapshot(snapshot_name)
+    syms = lib.list_symbols()
+    return f"Created snapshot {snapshot_name} with symbols {syms}"
 
 
 def snapshot_existing_name(lib, _):
@@ -75,6 +93,10 @@ def snapshot_existing_name(lib, _):
         snapshot_name = random.choice(existing_snapshots)
         lib.delete_snapshot(snapshot_name)
         lib.snapshot(snapshot_name)
+        syms = lib.list_symbols()
+        return f"Resnapshotted snapshot {snapshot_name} with symbols {syms}"
+
+    return "No snapshots to rename"
 
 
 def delete_snapshot(lib, _):
@@ -82,6 +104,10 @@ def delete_snapshot(lib, _):
     if len(existing_snapshots) > 0:
         snapshot_name = random.choice(existing_snapshots)
         lib.delete_snapshot(snapshot_name)
+        syms = lib.list_symbols()
+        return f"Deleted snapshot {snapshot_name} with symbols {syms}"
+
+    return "No snapshots to delete"
 
 
 def read_write_sample(lib, symbol):
@@ -89,15 +115,20 @@ def read_write_sample(lib, symbol):
     assert lib.read(symbol).data == "blah"
 
 
+def get_int_col_dataframe(size=10000, seed=0):
+    np.random.seed(seed)
+    return pd.DataFrame({"uint32": random_integers(size, np.uint32)})
+
+
 def write_and_prune_simple_df(lib, symbol):
-    df = test_int_col_dataframe(10000)
+    df = get_int_col_dataframe(10000)
     lib.write(symbol, df, metadata={"a": 1})
     assert_frame_equal(lib.read(symbol).data, df)
     assert lib.read(symbol).metadata == {"a": 1}
 
 
 def write_and_append_simple_df(lib, symbol):
-    df = test_int_col_dataframe(10000)
+    df = get_int_col_dataframe(10000)
     lib.write(symbol, df, metadata={"a": 1})
     assert_frame_equal(lib.read(symbol).data, df)
     assert lib.read(symbol).metadata == {"a": 1}
@@ -111,19 +142,19 @@ def write_and_append_simple_df(lib, symbol):
 
 
 def write_large_mixed_df_prune(lib, symbol):
-    df = test_wide_dataframe(LARGE_DF_SIZE)
-    lib.write(symbol, df, metadata={"something"}, prune_previous=True)
+    df = get_wide_dataframe(LARGE_DF_SIZE)
+    lib.write(symbol, df, metadata={"something"}, prune_previous_version=True)
     assert_frame_equal(lib.read(symbol).data, df)
 
 
 def write_large_mixed_df(lib, symbol):
-    df = test_wide_dataframe(LARGE_DF_SIZE)
+    df = get_wide_dataframe(LARGE_DF_SIZE)
     lib.write(symbol, df, metadata={"something"})
     assert_frame_equal(lib.read(symbol).data, df)
 
 
 def write_pickle(lib, symbol):
-    data = test_pickle()
+    data = get_pickle()
     lib.write(symbol, data)
     assert lib.read(symbol).data == data
 
@@ -168,16 +199,20 @@ def get_symbol(func, lib):
 
 def run_scenario(func, lib, with_snapshots, verbose):
     try:
+        symbol = get_symbol(func, lib)
         if verbose:
-            print("Running function {}".format(func.__name__))
-        func(lib, get_symbol(func, lib))
-        if with_snapshots:
-            lib.snapshot("snapshot" + datetime.utcnow().isoformat())
+            log.storage.info("Tasks - Running function {} symbol {}".format(func.__name__, symbol))
+        res = func(lib, symbol)
+        if verbose:
+            log.storage.info("Tasks - Function {} symbol {} returned {}".format(func.__name__, symbol, res))
+        if with_snapshots and lib.list_symbols():
+            rand_id = "".join(random.choices(string.ascii_letters, k=5))
+            lib.snapshot(rand_id + "snapshot" + datetime.utcnow().isoformat())
             # clean up old snapshots - more than 3 hours old
             for s in lib.list_snapshots():
-                t = datetime.strptime(s, "snapshot%Y-%m-%dT%H:%M:%S.%f")
+                t = datetime.strptime(s[len(rand_id) :], "snapshot%Y-%m-%dT%H:%M:%S.%f")
                 if (datetime.utcnow() - t).seconds > 60 * 60 * 3:
                     lib.delete_snapshot(s)
     except Exception as e:
-        print("Running", func.__name__, "failed due to: ", e)
+        log.storage.error("Tasks - Running", func.__name__, "failed due to: ", e)
         raise e

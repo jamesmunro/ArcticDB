@@ -1,56 +1,129 @@
 """
-Copyright 2023 Man Group Operations Limited
+Copyright 2026 Man Group Operations Limited
 
 Use of this software is governed by the Business Source License 1.1 included in the file licenses/BSL.txt.
 
 As of the Change Date specified in that file, in accordance with the Business Source License, use of this software will be governed by the Apache License, version 2.0.
 """
-from arcticdb.version_store.helper import ArcticMemoryConfig, extract_lib_config
-from arcticdb.version_store._store import NativeVersionStore
+
 from pickle import loads, dumps
-from arcticdb.config import save_runtime_config, load_runtime_config
-from arcticc.pb2.config_pb2 import RuntimeConfig
-from arcticdb_ext import read_runtime_config, get_config_int, set_config_int
-from arcticdb_ext.storage import OpenMode as _OpenMode
+from arcticdb_ext import (
+    unset_config_int,
+    unset_config_string,
+    get_config_double,
+    set_config_double,
+    unset_config_double,
+    get_all_config_int,
+    set_all_config_int,
+    get_all_config_string,
+    set_all_config_string,
+    get_all_config_double,
+    set_all_config_double,
+)
+from arcticdb.config import (
+    get_config_int,
+    set_config_int,
+    get_config_string,
+    set_config_string,
+)
 
 
-def test_config_roundtrip(arcticdb_test_library_config):
-    env = "default"
-    arcticc = ArcticMemoryConfig(arcticdb_test_library_config(), env)
-    lib_cfg = extract_lib_config(arcticc.env_cfg, "test.example")
-
-    library = NativeVersionStore.create_lib_from_lib_config(lib_cfg, env, _OpenMode.DELETE)
-    vs = NativeVersionStore(library, env, lib_cfg)
-    assert vs._cfg.write_options.column_group_size == lib_cfg.lib_desc.version.write_options.column_group_size
+def test_config_roundtrip(version_store_factory):
+    vs = version_store_factory(column_group_size=23, segment_row_size=42)
 
     dumped = dumps(vs)
     loaded = loads(dumped)
-    assert loaded._cfg.write_options.column_group_size == vs._cfg.write_options.column_group_size
-    assert loaded._lib_cfg.lib_desc.description == vs._lib_cfg.lib_desc.description
+    assert loaded._cfg.write_options.column_group_size == 23
+    assert loaded._cfg.write_options.segment_row_size == 42
     assert loaded.env == vs.env
-
-
-def test_runtime_config_roundtrip(tmpdir):
-    runtime_cfg = RuntimeConfig()
-    runtime_cfg.string_values["string"] = "stuff"
-    runtime_cfg.double_values["double"] = 2.5
-    runtime_cfg.int_values["int"] = 11
-    conf_path = "{}/{}".format(tmpdir, "test_rt_conf.yaml")
-    save_runtime_config(runtime_cfg, conf_path)
-    read_conf = load_runtime_config(conf_path)
-    assert read_conf.string_values["string"] == "stuff"
-    assert read_conf.double_values["double"] == 2.5
-    assert read_conf.int_values["int"] == 11
-
-
-def test_load_runtime_config():
-    runtime_cfg = RuntimeConfig()
-    runtime_cfg.int_values["NumThreads"] = 999999999
-    read_runtime_config(runtime_cfg)
-    num_threads = get_config_int("NumThreads")
-    assert num_threads == 999999999
+    assert loaded._lib_cfg == vs._lib_cfg
 
 
 def test_set_config_int():
     set_config_int("my_value", 25)
     assert get_config_int("my_value") == 25
+
+
+def test_get_all_set_all_config_roundtrip():
+    """Bulk export/import round-trip for all ConfigsMap types."""
+    set_config_int("BulkTestInt_A", 100)
+    set_config_int("BulkTestInt_B", 200)
+    set_config_string("BulkTestStr_X", "hello")
+    set_config_double("BulkTestDbl_Y", 3.14)
+    try:
+        # Export
+        all_ints = get_all_config_int()
+        all_strings = get_all_config_string()
+        all_doubles = get_all_config_double()
+
+        assert all_ints["BULKTESTINT_A"] == 100
+        assert all_ints["BULKTESTINT_B"] == 200
+        assert all_strings["BULKTESTSTR_X"] == "hello"
+        assert abs(all_doubles["BULKTESTDBL_Y"] - 3.14) < 1e-9
+
+        # Clear the values we set
+        unset_config_int("BulkTestInt_A")
+        unset_config_int("BulkTestInt_B")
+        unset_config_string("BulkTestStr_X")
+        unset_config_double("BulkTestDbl_Y")
+
+        assert get_config_int("BulkTestInt_A") is None
+        assert get_config_string("BulkTestStr_X") is None
+        assert get_config_double("BulkTestDbl_Y") is None
+
+        # Re-import from the saved snapshot
+        set_all_config_int(all_ints)
+        set_all_config_string(all_strings)
+        set_all_config_double(all_doubles)
+
+        assert get_config_int("BulkTestInt_A") == 100
+        assert get_config_int("BulkTestInt_B") == 200
+        assert get_config_string("BulkTestStr_X") == "hello"
+        assert abs(get_config_double("BulkTestDbl_Y") - 3.14) < 1e-9
+    finally:
+        unset_config_int("BulkTestInt_A")
+        unset_config_int("BulkTestInt_B")
+        unset_config_string("BulkTestStr_X")
+        unset_config_double("BulkTestDbl_Y")
+
+
+def test_config_preserved_in_pickle_roundtrip(version_store_factory):
+    """ConfigsMap values survive a pickle dumps/loads cycle via NativeVersionStore."""
+    set_config_int("PickleTestKey", 42)
+    try:
+        vs = version_store_factory()
+        dumped = dumps(vs)
+        # Clear before loading to prove the value is restored from the pickle payload
+        unset_config_int("PickleTestKey")
+        assert get_config_int("PickleTestKey") is None
+
+        loaded = loads(dumped)
+        assert get_config_int("PickleTestKey") == 42
+    finally:
+        unset_config_int("PickleTestKey")
+
+
+def test_config_preserved_in_library_pickle_roundtrip(lmdb_library):
+    """ConfigsMap values survive a pickle dumps/loads cycle via Library."""
+    set_config_int("LibPickleTestKey", 99)
+    try:
+        dumped = dumps(lmdb_library)
+        unset_config_int("LibPickleTestKey")
+        assert get_config_int("LibPickleTestKey") is None
+
+        loaded = loads(dumped)
+        assert get_config_int("LibPickleTestKey") == 99
+        # DevTools._nvs must be the same object as Library._nvs after unpickling
+        assert loaded._dev_tools._nvs is loaded._nvs
+    finally:
+        unset_config_int("LibPickleTestKey")
+
+
+def test_pickle_restores_skip_df_consolidation(lmdb_library):
+    """skip_df_consolidation flag must be preserved through pickle."""
+    # Library.__init__ sets the flag to True (on Pandas 2+); without the pickle
+    # fix, _initialize would reset it to False based on the env var default.
+    nvs = lmdb_library._nvs
+    nvs._normalizer.df._skip_df_consolidation = True
+    loaded_nvs = loads(dumps(nvs))
+    assert loaded_nvs._normalizer.df._skip_df_consolidation is True

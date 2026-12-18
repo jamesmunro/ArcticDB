@@ -7,6 +7,9 @@ All rights reserved.
 * Copyright (C) 2007-2012 Mozilla Foundation.  All rights reserved.
 * Copyright (C) 2009-present Facebook, Inc.  All rights reserved.
 
+This product includes software from the PRCE project (BSD).
+https://www.pcre.org/licence.txt
+
 This product includes software from the LZ4 project (BSD, 2-Clause).
 https://github.com/lz4/lz4/blob/dev/lib/LICENSE
 
@@ -66,9 +69,6 @@ This project includes software from the BitMagic project (Apache 2).
 * Copyright(c) 2002-2019 Anatoliy Kuznetsov(anatoliy_kuznetsov at yahoo.com)
 https://github.com/tlk00/BitMagic/blob/master/LICENSE
 
-This project includes software from the Wangle project (Apache 2).
-https://github.com/facebook/wangle/blob/main/LICENSE
-
 This project includes software from the librdkafka project (BSD, 2-Clause).
 * Copyright (c) 2012-2020, Magnus Edenhill. All rights reserved.
 https://github.com/edenhill/librdkafka/blob/master/LICENSE
@@ -100,12 +100,21 @@ https://github.com/hogliux/semimap/blob/master/LICENSE.md
 This product includes software from the spdlog project (MIT).
 * Copyright (c) 2016 Gabi Melman.
 
-This product includes software from emilib
-  * https://github.com/emilk/emilib
-  
-This product includes software from robin_hood hashmap and hashset (MIT)
-  * Copyright (c) 2018-2021 Martin Ankerl
-  * https://github.com/martinus/robin-hood-hashing
+This product includes software from the mimalloc project (MIT).
+* Copyright (c) 2018-2025 Microsoft Corporation, Daan Leijen
+https://github.com/microsoft/mimalloc/blob/main/LICENSE
+
+This product include software from azure-sdk-for-cpp (MIT)
+* Copyright (c) Microsoft Corporation.
+* https://github.com/Azure/azure-sdk-for-cpp
+
+This product include software from trustme (APACHE2/MIT)
+* Copyright 2017, Nathaniel J. Smith
+* https://github.com/python-trio/trustme
+
+This product include software from pymongo (APACHE2)
+* Copyright MongoDB, Inc.
+* https://github.com/mongodb/mongo-python-driver
 
 ---------------------------------------------------------------------------------------------------------------
 
@@ -221,6 +230,28 @@ The licenses for these third party components are included in LICENSE.txt
 
 ---------------------------------------------------------------------------------------------------------------
 
+This product includes code from azure-sdk-for-python (MIT), which includes the following in its NOTICE file:
+
+NOTICES AND INFORMATION
+Do Not Translate or Localize
+
+This software incorporates material from third parties. Microsoft makes certain
+open source code available at https://3rdpartysource.microsoft.com, or you may
+send a check or money order for US $5.00, including the product name, the open
+source component name, and version number, to:
+
+Source Code Compliance Team
+Microsoft Corporation
+One Microsoft Way
+Redmond, WA 98052
+USA
+
+Notwithstanding any other terms, you may reverse engineer this software to the
+extent required to debug changes to any libraries licensed under the GNU Lesser
+General Public License.
+
+---------------------------------------------------------------------------------------------------------------
+
 
 MIT License
 
@@ -242,9 +273,9 @@ MIT License
   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
   OF CONTRACT, TORT OR OTHERWISE,  ARISING FROM, OUT OF OR IN CONNECTION
   WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-  
+
 ---------------------------------------------------------------------------------------------------------------
-  
+
   The OpenLDAP Public License
   Version 2.8, 17 August 2003
 
@@ -374,3 +405,28 @@ OR OTHER DEALINGS IN THE SOFTWARE.
 Except as contained in this notice, the name of a copyright holder shall not
 be used in advertising or otherwise to promote the sale, use or other dealings
 in this Software without prior written authorization of the copyright holder.
+
+--------------------------------------------------------------------------------
+This product includes code from Apache Impala, which includes the following in
+its NOTICE file:
+
+  Apache Impala
+  Copyright 2019 The Apache Software Foundation
+
+  This product includes software developed at
+  The Apache Software Foundation (http://www.apache.org/).
+
+  Portions of this software were developed at
+  Cloudera, Inc (http://www.cloudera.com/).
+
+  This product includes software developed by the OpenSSL
+  Project for use in the OpenSSL Toolkit (http://www.openssl.org/)
+
+  This product includes cryptographic software written by Eric Young
+  (eay@cryptsoft.com).  This product includes software written by Tim
+  Hudson (tjh@cryptsoft.com).
+
+  This product includes software developed by the University of Chicago,
+  as Operator of Argonne National Laboratory.
+  Copyright (C) 1999 University of Chicago. All rights reserved.
+--------------------------------------------------------------------------------
